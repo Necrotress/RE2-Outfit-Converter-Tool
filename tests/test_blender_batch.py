@@ -9,6 +9,8 @@ from re2_outfit_converter.platform.blender_batch import (
     apply_blender_result_to_report,
     collect_mesh_mdf_jobs,
     collect_shipped_mmtr,
+    copy_identical_streaming_results,
+    split_identical_streaming_jobs,
     stock_shader_overrides,
     parse_result,
     write_manifest,
@@ -20,6 +22,32 @@ from re2_outfit_converter.platform.reports import ConversionReport
 def test_blender_script_bundled():
     script = blender_script_dir() / "batch_rt_to_re2.py"
     assert script.is_file()
+
+
+def test_the_face_is_not_welded_or_the_collar_rewritten():
+    source = (blender_script_dir() / "batch_rt_to_re2.py").read_text(encoding="utf-8")
+    for gone in (
+        "remove_doubles",
+        "_lift_dropped_collar",
+        "_hold_neck_band",
+        "_keep_collar_in_one_piece",
+        "_collar_neck_share",
+        "_graft_lower_face_from_numbered_mesh",
+    ):
+        assert gone not in source
+
+
+def test_mxoh_mesh_magic_is_restored_before_blender(tmp_path: Path):
+    mesh = (
+        tmp_path / "natives" / "x64" / "sectionroot" / "character"
+        / "player" / "pl1000" / "pl1005" / "pl1005.mesh.1808312334"
+    )
+    mesh.parent.mkdir(parents=True)
+    mesh.write_bytes(b"MXOH" + b"\x00" * 8)
+    jobs = collect_mesh_mdf_jobs(tmp_path, to_rt=True)
+    assert mesh.read_bytes().startswith(b"MESH")
+    assert len(jobs) == 1
+    assert jobs[0].kind == "mesh_rt"
 
 
 def test_collect_jobs(tmp_path: Path):
@@ -125,3 +153,92 @@ def test_parse_result(tmp_path: Path):
 def test_find_blender_tolerates_missing():
     # Should not raise; may return None on this machine.
     find_blender(r"C:\definitely\not\blender.exe")
+
+
+def _mesh(root: Path, *parts: str, data: bytes) -> Path:
+    path = root.joinpath(*parts)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(data)
+    return path
+
+
+def test_identical_streaming_mesh_is_not_a_second_job(tmp_path: Path):
+    body = b"MESH" + b"\x11" * 32
+    base = _mesh(
+        tmp_path, "natives", "x64", "sectionroot", "character", "player",
+        "pl1000", "pl1004", "pl1004.mesh.1808312334", data=body,
+    )
+    stream = _mesh(
+        tmp_path, "natives", "x64", "streaming", "sectionroot", "character",
+        "player", "pl1000", "pl1004", "pl1004.mesh.1808312334", data=body,
+    )
+    other = _mesh(
+        tmp_path, "natives", "x64", "streaming", "sectionroot", "character",
+        "player", "pl1000", "pl1004", "pl1004_face.mesh.1808312334",
+        data=b"MESH-other",
+    )
+    jobs = collect_mesh_mdf_jobs(tmp_path, to_rt=True)
+    run, pairs = split_identical_streaming_jobs(jobs)
+    assert len(jobs) == 3
+    assert {job.src for job in run} == {base, other}
+    assert len(pairs) == 1
+    assert pairs[0][0].src == stream
+    assert pairs[0][1].src == base
+    assert pairs[0][1].dst.name == "pl1004.mesh.2109108288"
+
+
+def test_streaming_twin_copies_the_converted_sectionroot(tmp_path: Path):
+    body = b"MESH-converted"
+    section = BlenderJob(
+        "mesh_rt",
+        _mesh(
+            tmp_path, "natives", "x64", "sectionroot", "pl1004.mesh.1808312334",
+            data=b"MESH-classic",
+        ),
+        _mesh(
+            tmp_path, "natives", "x64", "sectionroot", "pl1004.mesh.2109108288",
+            data=body,
+        ),
+    )
+    streaming = BlenderJob(
+        "mesh_rt",
+        _mesh(
+            tmp_path, "natives", "x64", "streaming", "sectionroot",
+            "pl1004.mesh.1808312334", data=b"MESH-classic",
+        ),
+        tmp_path / "natives" / "x64" / "streaming" / "sectionroot"
+        / "pl1004.mesh.2109108288",
+    )
+    report = ConversionReport()
+    retry = copy_identical_streaming_results(
+        tmp_path, [(streaming, section)], report,
+    )
+    assert retry == []
+    assert streaming.dst.read_bytes() == body
+    assert not streaming.src.exists()
+    assert report.converted_ops == [
+        "streaming twin: natives/x64/streaming/sectionroot/pl1004.mesh.2109108288",
+    ]
+
+
+def test_a_missing_sectionroot_result_keeps_the_streaming_job(tmp_path: Path):
+    section = BlenderJob(
+        "mesh_rt",
+        _mesh(tmp_path, "natives", "x64", "sectionroot", "a.mesh.1808312334", data=b"x"),
+        tmp_path / "natives" / "x64" / "sectionroot" / "a.mesh.2109108288",
+    )
+    streaming = BlenderJob(
+        "mesh_rt",
+        _mesh(
+            tmp_path, "natives", "x64", "streaming", "sectionroot",
+            "a.mesh.1808312334", data=b"x",
+        ),
+        tmp_path / "natives" / "x64" / "streaming" / "sectionroot" / "a.mesh.2109108288",
+    )
+    report = ConversionReport()
+    retry = copy_identical_streaming_results(
+        tmp_path, [(streaming, section)], report,
+    )
+    assert retry == [streaming]
+    assert streaming.src.is_file()
+    assert report.converted_ops == []

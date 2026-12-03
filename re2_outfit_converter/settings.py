@@ -85,7 +85,8 @@ def normalize_settings(data: dict) -> dict:
     settings["tag_output"] = settings["tag_zip_name"]
     settings["write_convert_log"] = bool(
         settings.get("write_convert_log", True))
-    settings.pop("ui_mode", None)
+    settings["ui_mode"] = (
+        "build" if settings.get("ui_mode") == "build" else "outfit")
     settings["settings_outfit_tags_open"] = bool(
         settings.get("settings_outfit_tags_open", True))
     settings["settings_claire_tags_open"] = bool(
@@ -245,9 +246,13 @@ def outfit_from_menu_label(
         else list(ALL_CONVERTIBLE_OUTFITS)
     )
     for outfit in outfits:
+        if text == outfit_menu_label(settings, outfit):
+            return outfit
+    for outfit in outfits:
+        if text == outfit.name:
+            return outfit
+    for outfit in outfits:
         marker = (tag_marker_for(settings, outfit) or "").strip()
-        if text in (
-            outfit_menu_label(settings, outfit), outfit.name, marker,
-        ):
+        if marker and text == marker:
             return outfit
     return None

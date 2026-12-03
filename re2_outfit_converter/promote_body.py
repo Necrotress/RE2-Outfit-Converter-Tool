@@ -11,9 +11,14 @@ import shutil
 from pathlib import Path
 
 from .character import CLAIRE_PROFILE, CharacterProfile
-from .isolation import add_rename, register_material_name_aliases
+from .isolation import (
+    add_rename,
+    private_body_chain_id,
+    register_material_name_aliases,
+)
 from .outfit_ops import OutfitOp
 from .paths import mesh_roots, resolve_ci
+from .outfits import PAK_CHAIN_STEMS
 from .reports import ConversionReport
 
 _TEX_HINT = (".tex", ".mdf2")
@@ -119,6 +124,7 @@ def merge_or_rename_body(
     if old_id == new_id or len(old_id) != len(new_id):
         return False
     promoted = False
+    chain_ids: dict[str, str] = {}
     for root in mesh_roots(profile or CLAIRE_PROFILE):
         root_dir = resolve_ci(staging, root)
         if root_dir is None or not root_dir.is_dir():
@@ -134,7 +140,17 @@ def merge_or_rename_body(
                 or name_low.startswith(old_id.lower() + "_")
             ):
                 continue
-            new_name = new_id + entry.name[len(old_id):]
+            # pl1005.chain is Noir's necktie. A private id keeps this
+            # cloth chain off that filename.
+            if ".chain" in name_low and (
+                new_id.lower() + ".chain"
+            ) in PAK_CHAIN_STEMS:
+                new_name = (
+                    private_body_chain_id(root_dir, old_id, chain_ids)
+                    + entry.name[len(old_id):]
+                )
+            else:
+                new_name = new_id + entry.name[len(old_id):]
             dest_file = entry.with_name(new_name)
             if dest_file.exists():
                 continue

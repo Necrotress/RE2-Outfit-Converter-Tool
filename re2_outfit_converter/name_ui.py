@@ -8,10 +8,6 @@ from .outfits import Outfit
 # Convert-to Claire targets that share mes_sys_costume / mes_sys_reward.
 SHARED_NAME_PACK_KEYS = CLAIRE_SHARED_NAME_PACK_KEYS
 
-SHARED_NAME_PACK_HINT = (
-    "Jacket / Tank / Classic* share one name file — use Costume names instead."
-)
-
 
 def is_convert_namable(target: Outfit | None) -> bool:
     """True when Convert can set an in-game name (DLC clairecos / leoncos)."""

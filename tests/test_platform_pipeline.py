@@ -70,6 +70,44 @@ def test_parked_classic_texture_is_upgraded_on_stm(tmp_path: Path):
     assert not (src / "pl2900_body_albm.tex.10").exists()
 
 
+def test_a_smaller_existing_texture_does_not_keep_the_classic_size(tmp_path: Path):
+    dest = (
+        tmp_path / "natives" / "stm" / "sectionroot" / "character"
+        / "player" / "pl1000" / "pl1004"
+    )
+    dest.mkdir(parents=True)
+    src = (
+        tmp_path / "natives" / "x64" / "sectionroot" / "character"
+        / "player" / "wap100"
+    )
+    src.mkdir(parents=True)
+    classic = _classic_tex()
+    (src / "pl2900_body_albm.tex.10").write_bytes(classic)
+    (dest / "pl2900_body_albm.tex.34").write_bytes(b"X" * len(classic))
+    _move_unmounted_textures_to(tmp_path, dest)
+    written = (dest / "pl2900_body_albm.tex.34").read_bytes()
+    assert written.startswith(b"TEX\x00")
+    assert written != b"X" * len(classic)
+
+
+def test_a_classic_texture_that_cannot_upgrade_stays_out_of_stm(tmp_path: Path):
+    dest = (
+        tmp_path / "natives" / "stm" / "sectionroot" / "character"
+        / "player" / "pl1000" / "pl1004"
+    )
+    dest.mkdir(parents=True)
+    src = (
+        tmp_path / "natives" / "x64" / "sectionroot" / "character"
+        / "player" / "wap100"
+    )
+    src.mkdir(parents=True)
+    (src / "broken.tex.10").write_bytes(b"not a texture")
+    assert _move_unmounted_textures_to(tmp_path, dest) == 0
+    assert (src / "broken.tex.10").is_file()
+    assert not (dest / "broken.tex.10").exists()
+    assert not (dest / "broken.tex.34").exists()
+
+
 def test_face_only_mesh_is_not_a_costume_dir(tmp_path: Path):
     section = tmp_path / "sectionroot"
     face = section / "character" / "player" / "pl1000" / "pl1050"
@@ -171,6 +209,38 @@ def test_ears_package_does_not_block_the_gold_textures(tmp_path: Path):
     )
     assert dest.is_file()
     assert dest.read_bytes() == b"GOLD"
+    assert not any("more than one costume" in note for note in warnings)
+
+
+def test_private_hair_mesh_does_not_block_addon_textures(tmp_path: Path):
+    """pl1855/pl1855.mesh is private hair, not a second costume."""
+    body = (
+        tmp_path / "Main" / "natives" / "x64" / "sectionroot"
+        / "character" / "player" / "pl1000" / "pl1006"
+    )
+    body.mkdir(parents=True)
+    (body / "pl1006.mesh.1808312334").write_bytes(b"B")
+    hair = (
+        tmp_path / "Main" / "natives" / "x64" / "sectionroot"
+        / "character" / "player" / "pl1000" / "pl1855"
+    )
+    hair.mkdir(parents=True)
+    (hair / "pl1855.mesh.1808312334").write_bytes(b"H")
+    addon = (
+        tmp_path / "Barefoot" / "natives" / "x64" / "sectionroot"
+        / "character" / "player" / "wap100" / "Pl1811" / "mesh"
+    )
+    addon.mkdir(parents=True)
+    (addon / "pl2900_dress3_atos.tex.34").write_bytes(b"ATOS")
+    warnings: list[str] = []
+    _park_bundle_addon_textures(tmp_path, warnings)
+    dest = (
+        tmp_path / "Barefoot" / "natives" / "x64" / "sectionroot"
+        / "character" / "player" / "pl1000" / "pl1006"
+        / "pl2900_dress3_atos.tex.34"
+    )
+    assert dest.is_file()
+    assert dest.read_bytes() == b"ATOS"
     assert not any("more than one costume" in note for note in warnings)
 
 

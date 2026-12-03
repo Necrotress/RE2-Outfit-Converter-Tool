@@ -104,6 +104,19 @@ def test_retarget_elza_to_noir_renames_and_registers_token(tmp_path: Path):
     assert rename_map.get("figure_pl1000_12.pfb") == "figure_pl1000_10.pfb"
 
 
+def test_the_preferred_figure_wins_when_two_extras_share_a_target(tmp_path: Path):
+    staging = tmp_path
+    _plant(staging, FIGURE_SCENE_11, b"military")
+    _plant(staging, FIGURE_SCENE_12, b"elza")
+    convert_figure_scenes_for_ops(
+        staging,
+        [(CLAIRE_OUTFIT_BY_KEY["elza"], CLAIRE_OUTFIT_BY_KEY["noir"])],
+        {},
+        ConversionReport(),
+    )
+    assert (staging / FIGURE_SCENE_10).read_bytes() == b"elza"
+
+
 def test_retarget_elza_to_military_uses_id_11(tmp_path: Path):
     staging = tmp_path
     _plant(staging, FIGURE_SCENE_12, b"mil-scene")

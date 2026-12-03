@@ -121,9 +121,11 @@ def open_settings_dialog(
         body, fg_color="transparent", corner_radius=0)
     scroll.pack(fill="both", expand=True)
 
-    def _option(parent, text, var, hint):
+    def _option(parent, text, var, hint=None):
         ctk.CTkCheckBox(parent, text=text, variable=var).pack(
-            anchor="w", padx=10, pady=(2, 0))
+            anchor="w", padx=10, pady=(2, 0 if hint else 4))
+        if not hint:
+            return
         ctk.CTkLabel(
             parent, text=hint, text_color=DIM,
             font=ctk.CTkFont(size=11), anchor="w",
@@ -132,16 +134,11 @@ def open_settings_dialog(
 
     write_log_var = tk.BooleanVar(
         value=bool(app.settings.get("write_convert_log", True)))
-    _option(
-        general, "Write convert log", write_log_var,
-        "Embeds convert.log in the output (single mod: next to modinfo; "
-        "multi-mod zip: one root log covering each subfolder).")
+    _option(general, "Write convert log", write_log_var)
 
     skip_done_var = tk.BooleanVar(
         value=bool(app.settings.get("skip_completion_dialog", False)))
-    _option(
-        general, "Skip completion dialog", skip_done_var,
-        'Show "Conversion completed" under the bar instead of a popup.')
+    _option(general, "Skip completion dialog", skip_done_var)
 
     menu_label_var = tk.StringVar(
         value=(
@@ -200,11 +197,12 @@ def open_settings_dialog(
             text="▾" if expanded else "▸",
         )
         toggle_btn.pack(side="left", padx=(0, 6))
-        ctk.CTkLabel(
+        title_label = ctk.CTkLabel(
             header, text=title,
             font=ctk.CTkFont(size=12, weight="bold"),
             anchor="w",
-        ).pack(side="left")
+        )
+        title_label.pack(side="left")
 
         inner = ctk.CTkFrame(section, fg_color="transparent")
         if expanded:
@@ -222,6 +220,7 @@ def open_settings_dialog(
 
         toggle_btn.configure(command=_toggle)
         header.bind("<Button-1>", lambda _e: _toggle())
+        title_label.bind("<Button-1>", lambda _e: _toggle())
         return inner
 
     tags_inner = _add_collapsible(
@@ -243,7 +242,7 @@ def open_settings_dialog(
         "Example: Description=... [Non-RTX]")
     ctk.CTkLabel(
         tags_inner,
-        text="Custom tag text (include brackets if wanted, e.g. [Elza], {X}):",
+        text="Tag text, e.g. [Elza].",
         text_color=DIM,
         font=ctk.CTkFont(size=11),
         anchor="w",
@@ -290,7 +289,7 @@ def open_settings_dialog(
     ).pack(anchor="w", padx=10, pady=(12, 2))
     ctk.CTkCheckBox(
         scroll,
-        text="Use Blender for mesh and material conversion",
+        text="Use Blender",
         variable=use_blender_var,
     ).pack(anchor="w", padx=10, pady=(2, 0))
     ctk.CTkLabel(

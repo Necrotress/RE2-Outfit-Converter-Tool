@@ -41,6 +41,28 @@ def test_patch_utf16_ci():
     assert b"p\x00l\x001\x008\x000\x000" in out
 
 
+def test_a_utf16_string_after_an_odd_header_is_still_rewritten():
+    old = "pl1070"
+    new = "pl1800"
+    u16 = b"".join(bytes([ord(c), 0]) for c in old)
+    data = b"\x00" + u16
+    view = utf16_ascii_lower(data)
+    needle = b"".join(bytes([ord(c), 0]) for c in old.lower())
+    out, n = patch_utf16_ci(data, view, old, new, needle)
+    assert n == 1
+    assert b"p\x00l\x001\x008\x000\x000" in out
+
+
+def test_a_rename_does_not_feed_the_next_rename(tmp_path: Path):
+    report = ConversionReport()
+    target = tmp_path / "body.mdf2"
+    target.write_bytes(b"pl1000 pl1001")
+    patch_binaries(
+        tmp_path, {"pl1000": "pl1001", "pl1001": "pl1003"}, report,
+    )
+    assert target.read_bytes() == b"pl1001 pl1003"
+
+
 def test_patch_binaries_warns_on_length_mismatch(tmp_path: Path):
     report = ConversionReport()
     f = tmp_path / "x.mdf2"
@@ -112,6 +134,21 @@ def test_body_rename_updates_the_texture_filename_for_every_slot(tmp_path: Path)
         assert chain not in rename_map
 
 
+def test_shorter_rename_does_not_overwrite_a_longer_path(tmp_path: Path):
+    report = ConversionReport()
+    body = tmp_path / "body.mdf2"
+    body.write_bytes(b"pl1000/pl1006")
+    patch_binaries(
+        tmp_path,
+        {
+            "pl1000/pl1006": "pl1002/pl1002",
+            "pl1006": "pl1004",
+        },
+        report,
+    )
+    assert body.read_bytes() == b"pl1002/pl1002"
+
+
 def test_patch_binaries_skips_oversized(tmp_path: Path, monkeypatch):
     import re2_outfit_converter.path_patch as pp
 
@@ -126,3 +163,32 @@ def test_patch_binaries_skips_oversized(tmp_path: Path, monkeypatch):
     )
     assert any("too large" in w for w in report.warnings)
     assert b"pl1070" in f.read_bytes()
+
+
+def test_face_addon_keeps_vanilla_maps_and_follows_the_custom_face(tmp_path: Path):
+    """pl1060_Face moves with the private face. pl1050_RTT stays on the pak."""
+    from re2_outfit_converter.isolation import rename_entries
+
+    root = (
+        tmp_path / "natives" / "x64" / "sectionroot" / "character"
+        / "player" / "pl1000"
+    )
+    face = root / "pl1050"
+    face.mkdir(parents=True)
+    albedo = (
+        "SectionRoot/Character/Player/pl1000/pl1050/pl1060_Face_ALBM.tex"
+    )
+    rtt = "SectionRoot/Character/Player/pl1000/pl1050/pl1050_RTT.rtex"
+    (face / "pl1060.mdf2.10").write_bytes(
+        albedo.encode("utf-16le") + b"\x00\x00" + rtt.encode("utf-16le") + b"\x00\x00"
+    )
+    rename_map: dict[str, str] = {}
+    rename_entries(
+        root, tmp_path, "pl1050", "pl1811", rename_map, ConversionReport(),
+        register_dir_prefix=True,
+        keep_unshipped_same_id=True,
+    )
+    moved = rename_map[albedo]
+    assert moved.lower().endswith("/pl1811/pl1060_face_albm.tex")
+    assert "/pl1050/" not in moved.lower()
+    assert rtt not in rename_map

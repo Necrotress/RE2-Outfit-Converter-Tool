@@ -392,3 +392,142 @@ def test_hair_rename_keeps_pak_textures_and_the_vanilla_chain(tmp_path: Path):
     assert _u16("pl1070.chain") in data
     assert _u16("pl1890/pl1890_Hair_ALBA.tex") in data
     assert _u16("pl1890.chain") not in data
+
+
+def test_elza_chain_file_stays_off_noirs_pak_name(tmp_path: Path):
+    staging = tmp_path
+    root = (
+        staging / "natives" / "x64" / "sectionroot" / "character"
+        / "player" / "pl1000"
+    )
+    root.mkdir(parents=True)
+    (root / "pl1004").mkdir()
+    (root / "pl1004" / "pl1004.mesh.1808312334").write_bytes(b"mesh")
+    (root / "pl1004.chain.21").write_bytes(b"cardigan")
+    prefab = staging / "pl1000_body.pfb.16"
+    prefab.write_bytes(_u16("SectionRoot/Character/Player/pl1000/pl1004.chain"))
+
+    rename_map: dict[str, str] = {}
+    report = ConversionReport()
+    rename_entries(root, staging, "pl1004", "pl1005", rename_map, report)
+    patch_binaries(staging, rename_map, report)
+
+    private = next(root.glob("pl18*.chain.21"))
+    stem = private.name.split(".chain", 1)[0]
+    assert private.read_bytes() == b"cardigan"
+    assert not (root / "pl1004.chain.21").exists()
+    assert not (root / "pl1005.chain.21").exists()
+    data = prefab.read_bytes()
+    assert _u16(f"{stem}.chain") in data
+    assert _u16("pl1004.chain") not in data
+    assert _u16("pl1005.chain") not in data
+    assert (root / "pl1005" / "pl1005.mesh.1808312334").is_file()
+
+
+def test_an_existing_pak_chain_does_not_keep_the_source_chain(tmp_path: Path):
+    root = (
+        tmp_path / "natives" / "x64" / "sectionroot" / "character"
+        / "player" / "pl1000"
+    )
+    root.mkdir(parents=True)
+    (root / "pl1004").mkdir()
+    (root / "pl1004" / "pl1004.mesh.1808312334").write_bytes(b"mesh")
+    (root / "pl1004.chain.21").write_bytes(b"cardigan")
+    (root / "pl1005.chain.21").write_bytes(b"necktie")
+
+    rename_entries(
+        root, tmp_path, "pl1004", "pl1005", {}, ConversionReport(),
+    )
+
+    assert (root / "pl1005.chain.21").read_bytes() == b"necktie"
+    assert not (root / "pl1004.chain.21").exists()
+    assert next(root.glob("pl18*.chain.21")).read_bytes() == b"cardigan"
+
+
+def test_a_shared_chain_id_stays_when_the_second_root_has_that_folder(tmp_path: Path):
+    from re2_outfit_converter.isolation import private_body_chain_id
+
+    first_root = tmp_path / "a"
+    second_root = tmp_path / "b"
+    first_root.mkdir()
+    second_root.mkdir()
+    cache: dict[str, str] = {}
+    chosen = private_body_chain_id(first_root, "pl1004", cache)
+    (second_root / chosen).mkdir()
+
+    assert private_body_chain_id(second_root, "pl1004", cache) == chosen
+
+
+def test_both_mesh_roots_share_one_private_chain(tmp_path: Path):
+    from re2_outfit_converter.meshes import convert_mesh_ids
+
+    roots = [
+        tmp_path / "natives" / "x64" / "sectionroot" / "character"
+        / "player" / "pl1000",
+        tmp_path / "natives" / "x64" / "streaming" / "sectionroot"
+        / "character" / "player" / "pl1000",
+    ]
+    for root in roots:
+        root.mkdir(parents=True)
+        (root / "pl1004.chain.21").write_bytes(b"cardigan")
+    (roots[0] / "pl1800").mkdir()
+    prefab = tmp_path / "pl1000_body.pfb.16"
+    prefab.write_bytes(_u16("SectionRoot/Character/Player/pl1000/pl1004.chain"))
+
+    rename_map: dict[str, str] = {}
+    convert_mesh_ids(
+        tmp_path, AnalysisResult(root=tmp_path),
+        CLAIRE_OUTFIT_BY_KEY["elza"], CLAIRE_OUTFIT_BY_KEY["noir"],
+        rename_map, ConversionReport(),
+    )
+    patch_binaries(tmp_path, rename_map, ConversionReport())
+
+    names = [next(root.glob("pl18*.chain.21")).name for root in roots]
+    assert names[0] == names[1]
+    assert names[0] != "pl1800.chain.21"
+    stem = names[0].split(".chain", 1)[0]
+    data = prefab.read_bytes()
+    assert _u16(f"{stem}.chain") in data
+    assert _u16("pl1005.chain") not in data
+    assert not (roots[1] / "pl1800.chain.21").exists()
+
+
+def test_a_sectionroot_only_mod_does_not_gain_a_streaming_copy(tmp_path: Path):
+    from re2_outfit_converter.meshes import sync_streaming_meshes
+
+    section = (
+        tmp_path / "natives" / "x64" / "sectionroot" / "character"
+        / "player" / "pl1000"
+    )
+    section.mkdir(parents=True)
+    (section / "pl1006").mkdir()
+    (section / "pl1006" / "pl1006.mesh.1808312334").write_bytes(b"mesh")
+    (section / "pl1006.chain.21").write_bytes(b"chain")
+    report = ConversionReport()
+    sync_streaming_meshes(tmp_path, CLAIRE_OUTFIT_BY_KEY["military"], report)
+
+    assert not (tmp_path / "natives" / "x64" / "streaming").exists()
+    assert report.rename_ops == []
+
+
+def test_a_missing_mesh_is_copied_when_both_roots_already_exist(tmp_path: Path):
+    from re2_outfit_converter.meshes import sync_streaming_meshes
+
+    section = (
+        tmp_path / "natives" / "x64" / "sectionroot" / "character"
+        / "player" / "pl1000"
+    )
+    stream = (
+        tmp_path / "natives" / "x64" / "streaming" / "sectionroot"
+        / "character" / "player" / "pl1000"
+    )
+    section.mkdir(parents=True)
+    stream.mkdir(parents=True)
+    (section / "pl1006").mkdir()
+    (section / "pl1006" / "pl1006.mesh.1808312334").write_bytes(b"mesh")
+    report = ConversionReport()
+    sync_streaming_meshes(tmp_path, CLAIRE_OUTFIT_BY_KEY["military"], report)
+
+    copied = stream / "pl1006" / "pl1006.mesh.1808312334"
+    assert copied.read_bytes() == b"mesh"
+    assert report.rename_ops == ["mirrored to streaming: pl1006"]

@@ -60,7 +60,81 @@ def _load_api(package: str):
     mesh = importlib.import_module(f"{package}.modules.mesh.blender_re_mesh")
     mdf_file = importlib.import_module(f"{package}.modules.mdf.file_re_mdf")
     file_re_mesh = importlib.import_module(f"{package}.modules.mesh.file_re_mesh")
+    _skip_blank_submeshes(mesh)
+    import mesh_bones  # noqa: WPS433 — Blender script sibling
+
+    mesh_bones.install_skeleton_offset_read(file_re_mesh)
+    _silence_editor_popups(package, mesh)
     return mesh, mdf_file, file_re_mesh
+
+
+def _silence_editor_popups(package: str, mesh_mod) -> None:
+    """Background Blender has no window. A warning popup ends the process.
+
+    The mesh editor opens that popup after a successful export when a
+    submesh has no weights. The file is already written, then the popup
+    crashes Blender, so every later mesh is deleted and the outfit falls
+    back to the vanilla parts.
+    """
+    import importlib
+
+    def box(message="", title="Message Box", icon="INFO"):
+        del icon
+        text = message or title
+        if text:
+            print(f"RE2RTX_POPUP: {text}")
+
+    def err(message=""):
+        print(f"RE2RTX_POPUP: {message}")
+
+    mesh_mod.showMessageBox = box
+    mesh_mod.showErrorMessageBox = err
+
+    def _window(*_args, **_kwargs):
+        print("RE2RTX_POPUP: mesh export reported errors")
+
+    mesh_mod.showREMeshErrorWindow = _window
+    for mod_name in (
+        f"{package}.modules.mdf.blender_re_mdf",
+        f"{package}.modules.mdf.blender_re_mesh_mdf",
+        f"{package}.modules.blender_utils",
+        f"{package}.modules.mesh.re_mesh_export_errors",
+    ):
+        try:
+            mod = importlib.import_module(mod_name)
+        except Exception:
+            continue
+        if hasattr(mod, "showMessageBox"):
+            mod.showMessageBox = box
+        if hasattr(mod, "showErrorMessageBox"):
+            mod.showErrorMessageBox = err
+        if hasattr(mod, "showREMeshErrorWindow"):
+            mod.showREMeshErrorWindow = _window
+
+
+_BLANK_SUBMESH_PATCHED = False
+
+
+def _skip_blank_submeshes(mesh_mod) -> None:
+    """Do not let a blank wing (or similar) piece abort the whole import."""
+    global _BLANK_SUBMESH_PATCHED
+    if _BLANK_SUBMESH_PATCHED:
+        return
+    import mesh_material_order  # noqa: WPS433 — Blender script sibling
+
+    original = mesh_mod.importLODGroup
+
+    def _import(parsed, *args, **kwargs):
+        removed = mesh_material_order.drop_empty_submeshes(parsed)
+        if removed:
+            print(
+                f"RE2RTX_MESH: skipped {removed} blank submesh(es) "
+                "(face count 0)"
+            )
+        return original(parsed, *args, **kwargs)
+
+    mesh_mod.importLODGroup = _import
+    _BLANK_SUBMESH_PATCHED = True
 
 
 def _clear_scene():
@@ -96,7 +170,9 @@ def _mesh_import_options(*, clear_scene: bool = True) -> dict:
         "useBackfaceCulling": False,
         "reloadCachedTextures": False,
         "mdfPath": "",
-        "importAllLODs": True,
+        # An 8-LOD body re-exported in full builds a vertex buffer the
+        # ray-tracing game will not draw, so the vanilla mesh stays.
+        "importAllLODs": False,
         "importBlendShapes": True,
         "rotate90": True,
         "mergeArmature": "",
@@ -112,7 +188,7 @@ def _mesh_export_options(target_collection: str) -> dict:
     return {
         "targetCollection": target_collection,
         "selectedOnly": False,
-        "exportAllLODs": True,
+        "exportAllLODs": False,
         "exportBlendShapes": True,
         "rotate90": True,
         "useBlenderMaterialName": False,
@@ -385,12 +461,28 @@ def _validate_classic_mdf(src: str, dst: str) -> None:
         )
 
 
+def _restore_authored_shading(src: str, dst: str, file_re_mesh) -> None:
+    import mesh_material_order  # noqa: WPS433 — Blender script sibling
+
+    note = mesh_material_order.apply_authored_shading(src, dst, file_re_mesh)
+    if note:
+        print(f"RE2RTX_MESH: {note}")
+
+
 def _restore_material_order(src: str, dst: str, file_re_mesh) -> None:
     import mesh_material_order  # noqa: WPS433 — Blender script sibling
 
     note = mesh_material_order.restore_mesh_material_order(src, dst, file_re_mesh)
     if note:
         print(f"RE2RTX_MESH: {note}")
+
+
+def _restore_bone_bind(src: str, dst: str) -> None:
+    import mesh_bones  # noqa: WPS433 — Blender script sibling
+
+    written = mesh_bones.restore_authored_bone_bind(src, dst)
+    if written:
+        print(f"RE2RTX_MESH: restored the bind on {written} bone(s)")
 
 
 def _relax_bone_links(src: str, file_re_mesh) -> None:
@@ -420,7 +512,209 @@ def convert_mesh(src: str, dst: str, mesh_api, file_re_mesh) -> None:
     if not os.path.isfile(dst):
         raise RuntimeError(f"Export did not create file: {dst}")
     _restore_material_order(src, dst, file_re_mesh)
+    _restore_authored_shading(src, dst, file_re_mesh)
+    _restore_bone_bind(src, dst)
     _validate_classic_mesh(dst)
+
+
+def _offset_clothing_shells(collection_name: str) -> None:
+    """Push sock and skirt shells out so the skin body cannot cover them.
+
+    The jacket shader has no cloth depth bias. The skin mesh is coplanar
+    with the sock, so the skin wins in patches and the sock looks torn.
+    Two millimeters along the authored normal wins the depth test.
+    """
+    import bpy
+    from mathutils import Vector
+
+    col = bpy.data.collections.get(collection_name)
+    if col is None:
+        return
+    offset = 0.002
+    count = 0
+    for obj in col.all_objects:
+        if obj.type != "MESH":
+            continue
+        low = obj.name.lower()
+        if "skirt" not in low and "sock" not in low:
+            continue
+        mesh = obj.data
+        for vert in mesh.vertices:
+            normal = Vector(vert.normal)
+            if normal.length_squared < 1e-8:
+                continue
+            vert.co += normal.normalized() * offset
+        mesh.update()
+        count += 1
+    if count:
+        print(f"RE2RTX_MESH: offset {count} clothing shell(s) by {offset}")
+
+
+def _charm_vertices(obj) -> list[int]:
+    """Verts of a small charm whose UVs stretch across the outfit atlas.
+
+    The pendant is a few centimetres across but its UVs run down the
+    texture, so it samples the dress and comes out white. A sleeve is
+    the same material and is not this small.
+    """
+    mesh = obj.data
+    layer = mesh.uv_layers.active
+    if layer is None or len(mesh.vertices) < 400:
+        return []
+    span: dict[int, list[float]] = {}
+    for loop in mesh.loops:
+        uv = layer.data[loop.index].uv
+        rec = span.get(loop.vertex_index)
+        if rec is None:
+            span[loop.vertex_index] = [uv.x, uv.y, uv.x, uv.y]
+        else:
+            rec[0] = min(rec[0], uv.x)
+            rec[1] = min(rec[1], uv.y)
+            rec[2] = max(rec[2], uv.x)
+            rec[3] = max(rec[3], uv.y)
+    cells: dict[tuple[int, int, int], list[int]] = {}
+    for vert in mesh.vertices:
+        key = (round(vert.co.x * 50), round(vert.co.y * 50), round(vert.co.z * 50))
+        cells.setdefault(key, []).append(vert.index)
+    seen: set[tuple[int, int, int]] = set()
+    best: list[int] = []
+    for key in list(cells):
+        if key in seen:
+            continue
+        stack = [key]
+        seen.add(key)
+        idxs: list[int] = []
+        while stack:
+            here = stack.pop()
+            idxs.extend(cells[here])
+            for step in (
+                (1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1),
+            ):
+                nxt = (here[0] + step[0], here[1] + step[1], here[2] + step[2])
+                if nxt in cells and nxt not in seen:
+                    seen.add(nxt)
+                    stack.append(nxt)
+        if len(idxs) < 40 or len(idxs) > len(mesh.vertices) * 0.2:
+            continue
+        xs = [mesh.vertices[i].co.x for i in idxs]
+        ys = [mesh.vertices[i].co.y for i in idxs]
+        zs = [mesh.vertices[i].co.z for i in idxs]
+        if max(max(xs) - min(xs), max(ys) - min(ys), max(zs) - min(zs)) >= 0.08:
+            continue
+        us = []
+        vs = []
+        for index in idxs:
+            rec = span.get(index)
+            if rec is None:
+                continue
+            us.extend((rec[0], rec[2]))
+            vs.extend((rec[1], rec[3]))
+        if not us:
+            continue
+        if max(max(us) - min(us), max(vs) - min(vs)) <= 0.3:
+            continue
+        if len(idxs) > len(best):
+            best = idxs
+    return best
+
+
+def _sibling_mdf_names(mesh_path: str, file_re_mesh) -> set[str]:
+    """Material names in the MDF beside this mesh. Empty when there is none."""
+    import importlib
+
+    folder = os.path.dirname(mesh_path)
+    if not folder or not os.path.isdir(folder):
+        return set()
+    stem = os.path.basename(mesh_path).split(".")[0].lower()
+    found = [
+        name for name in os.listdir(folder) if ".mdf2." in name.lower()
+    ]
+    found.sort(key=lambda name: (not name.lower().startswith(stem), name.lower()))
+    mdf_path = os.path.join(folder, found[0]) if found else ""
+    if not mdf_path:
+        return set()
+    package = file_re_mesh.__package__.rsplit(".", 1)[0]
+    try:
+        mdf_io = importlib.import_module(package + ".mdf.file_re_mdf")
+        parsed = mdf_io.readMDF(mdf_path)
+    except (ImportError, OSError, AttributeError):
+        return set()
+    return {
+        getattr(mat, "materialName", "")
+        for mat in (getattr(parsed, "materialList", None) or [])
+        if getattr(mat, "materialName", "")
+    }
+
+
+def _detach_charms(collection_name: str, avoid_names: set[str] | None = None) -> None:
+    """Move a pendant off the dress material and onto an empty slot.
+
+    The empty slot is a single triangle the mesh never draws. Its name
+    must not already be a material in the MDF, or the dress and the
+    jacket stop pairing. Ray tracing then binds that name to the metal map.
+    """
+    import bpy
+
+    col = bpy.data.collections.get(collection_name)
+    if col is None:
+        return
+    meshes = [obj for obj in col.all_objects if obj.type == "MESH" and obj.data]
+    blocked = {name.lower() for name in (avoid_names or set())}
+    busy = set()
+    for obj in meshes:
+        if len(obj.data.vertices) > 6 and obj.data.materials:
+            busy.add(obj.data.materials[0].name.split(".")[0].lower())
+    empties = []
+    for obj in meshes:
+        if len(obj.data.vertices) > 6 or not obj.data.materials:
+            continue
+        mat_name = obj.data.materials[0].name.split(".")[0].lower()
+        if mat_name in blocked or mat_name in busy:
+            continue
+        empties.append(obj)
+    if not empties:
+        return
+    donor = empties[0]
+    # The exporter reads the material from the object name
+    # (Group_0_Sub_4__pl2020_Boots_Mat), not from the Blender material.
+    # The pendant has to take that name. Dropping the empty object without
+    # it shortens the material list and the jacket, skirt, and heels never
+    # get a name.
+    slot_name = donor.name
+    piece = None
+    moved = 0
+    for obj in meshes:
+        if len(obj.data.vertices) < 400:
+            continue
+        chosen = _charm_vertices(obj)
+        if not chosen:
+            continue
+        want = set(chosen)
+        bpy.ops.object.select_all(action="DESELECT")
+        bpy.context.view_layer.objects.active = obj
+        obj.select_set(True)
+        bpy.ops.object.mode_set(mode="EDIT")
+        bpy.ops.mesh.select_all(action="DESELECT")
+        bpy.ops.object.mode_set(mode="OBJECT")
+        for vert in obj.data.vertices:
+            vert.select = vert.index in want
+        bpy.ops.object.mode_set(mode="EDIT")
+        bpy.ops.mesh.separate(type="SELECTED")
+        bpy.ops.object.mode_set(mode="OBJECT")
+        for new in list(bpy.context.selected_objects):
+            if new == obj or new.type != "MESH":
+                continue
+            if new.name not in col.all_objects:
+                col.objects.link(new)
+            piece = new
+            moved += len(new.data.vertices)
+        if piece is not None:
+            break
+    if piece is None:
+        return
+    bpy.data.objects.remove(donor, do_unlink=True)
+    piece.name = slot_name
+    print(f"RE2RTX_MESH: pendant uses {slot_name} ({moved} verts)")
 
 
 def convert_mesh_to_rt(src: str, dst: str, mesh_api, file_re_mesh) -> None:
@@ -433,6 +727,8 @@ def convert_mesh_to_rt(src: str, dst: str, mesh_api, file_re_mesh) -> None:
     collection = _find_mesh_collection()
     if not collection:
         raise RuntimeError("No RE mesh collection after import")
+    _offset_clothing_shells(collection)
+    _detach_charms(collection, _sibling_mdf_names(src, file_re_mesh))
     os.makedirs(os.path.dirname(dst) or ".", exist_ok=True)
     ok = mesh_api.exportREMeshFile(dst, _mesh_export_options(collection))
     if ok is False:
@@ -440,6 +736,13 @@ def convert_mesh_to_rt(src: str, dst: str, mesh_api, file_re_mesh) -> None:
     if not os.path.isfile(dst):
         raise RuntimeError(f"Export did not create file: {dst}")
     _restore_material_order(src, dst, file_re_mesh)
+    _restore_authored_shading(src, dst, file_re_mesh)
+    _restore_bone_bind(src, dst)
+    import mesh_material_order  # noqa: WPS433 — Blender script sibling
+
+    note = mesh_material_order.apply_neck_wetmask_uvs(dst, file_re_mesh)
+    if note:
+        print(f"RE2RTX_MESH: {note}")
     _validate_mesh(dst, RE2RT_MESH_INTERNAL_VERSION, "RE2 RT")
 
 
@@ -457,6 +760,8 @@ def _align_mdf_to_sibling_mesh(
     rank = mesh_material_order.albedo_rank_in_folder(os.path.dirname(src))
     return mesh_material_order.align_mdf_names_to_mesh(
         mdf, names, used, albedo_rank=rank,
+        neck_bands=set(mesh_material_order.neck_band_material_names(loaded)),
+        face_counts=mesh_material_order.material_face_counts(loaded),
     )
 
 

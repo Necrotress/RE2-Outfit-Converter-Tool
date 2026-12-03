@@ -78,7 +78,7 @@ def make_material(name, mmtr, *, shader=0, flags=0, textures=(), props=()):
 def rtxify(materials, shipped=(), re3_player_dest=None):
     mdf = FakeMDF(materials)
     notes = mdf_rtxify.rtxify_mdf(
-        mdf, FakeMDFApi, list(shipped), re3_player_dest=re3_player_dest
+        mdf, FakeMDFApi, list(shipped), re3_player_dest=re3_player_dest,
     )
     return mdf, notes
 
@@ -625,6 +625,51 @@ def test_preset_choice_prefers_the_more_specific_keyword():
     assert mdf_presets.preset_for_mmtr("expensiveeyecornea.mmtr") == "Eye Lens.json"
     assert mdf_presets.preset_for_mmtr("character_eyetransparentex.mmtr") == "Tearline.json"
     assert mdf_presets.preset_for_mmtr("totally_unknown.mmtr") == "Character.json"
+
+
+def test_lamp_emissive_shrinks_to_the_ray_tracing_shader():
+    classic = mdf_presets.load_preset("RE2", "Emissive.json")
+    props = []
+    for entry in classic["Property List"]:
+        value = mdf_presets.prop_value_list(entry.get("Value"))
+        if entry["Property Name"] == "EmissiveIntensity":
+            value = [0.37]
+        props.append((entry["Property Name"], value))
+    textures = [
+        (
+            item["Texture Type"],
+            "SectionRoot/Character/Player/pl1000/pl1005/pl1000_Bottom_ALBM.tex"
+            if item["Texture Type"] == "BaseMetalMap"
+            else item["Texture Path"],
+        )
+        for item in classic["Texture Bindings"]
+    ]
+    mat = make_material(
+        "pl1000_Panel_Mat",
+        "MasterMaterial/Master/Env_Emissive.mmtr",
+        flags=0x14,
+        props=props,
+        textures=textures,
+    )
+    mdf, notes = rtxify([mat])
+    got = mdf.materialList[0]
+    rt = mdf_presets.load_preset("RE2RT", "Emissive.json")
+    assert [p.propName for p in got.propertyList] == [
+        item["Property Name"] for item in rt["Property List"]
+    ]
+    intensity = next(p for p in got.propertyList if p.propName == "EmissiveIntensity")
+    assert intensity.propValue == [0.37]
+    flash = next(p for p in got.propertyList if p.propName == "FlashingAnim")
+    assert flash.propValue == [0.0]
+    assert got.flags.asInt32 == 0x14
+    assert got.mmtrPath.endswith("Env_Emissive.mmtr")
+    assert [t.textureType for t in got.textureList] == [
+        item["Texture Type"] for item in rt["Texture Bindings"]
+    ]
+    albedo = next(t for t in got.textureList if t.textureType == "BaseMetalMap")
+    assert albedo.texturePath.endswith("pl1000/pl1005/pl1000_Bottom_ALBM.tex")
+    assert not any(t.textureType.startswith("Rain") for t in got.textureList)
+    assert any("pl1000_Panel_Mat" in note and "RT-only" in note for note in notes)
 
 
 def test_pak_roots_match_between_blender_and_converter():

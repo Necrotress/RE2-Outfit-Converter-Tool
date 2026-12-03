@@ -73,6 +73,8 @@ Mods/
 # Logs / local dumps
 *.log
 *.tmp
+*.dmp
+blender.crash.txt
 
 # Editors / tooling
 .cursor/

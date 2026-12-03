@@ -6,7 +6,11 @@ import struct
 import zipfile
 from pathlib import Path
 
-from re2_outfit_converter.analyzer import analyze, game_build_direction
+from re2_outfit_converter.analyzer import (
+    analyze,
+    game_build_direction,
+    opposite_game_build,
+)
 from re2_outfit_converter.converter import convert_game_build
 
 
@@ -23,6 +27,12 @@ def _classic_tex() -> bytes:
     struct.pack_into("<QII", buf, 32, header, 16, len(payload))
     buf[header:] = payload
     return bytes(buf)
+
+
+def test_build_conversion_targets_the_other_build():
+    assert opposite_game_build("Classic") == "Ray tracing"
+    assert opposite_game_build("Ray tracing") == "Classic"
+    assert opposite_game_build("-") == "Ray tracing"
 
 
 def test_game_build_direction_text():

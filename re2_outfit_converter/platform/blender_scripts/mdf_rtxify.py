@@ -6,8 +6,9 @@
 #     (0x08000098 on body, 0x08000099 on face). Classic has the bit clear.
 #   - Expensive-transparent materials use shaderType 13 in RT. Classic RE2
 #     uses 10 and classic RE3 uses 11 for the same slot.
-#   - Hair, decal, emissive and environment materials are byte-identical
-#     apart from the file version, so they are left alone.
+#   - Hair, decal, and environment materials are byte-identical apart from
+#     the file version, so they are left alone. Env_Emissive is the exception:
+#     a lamp's classic table is longer than the ray-tracing shader.
 #
 # A shipped classic .mmtr cannot load in RT (the game's copies are
 # .mmtr.2109101635, and it has no Record_Player_Cloth_RE3). Leaving those
@@ -46,11 +47,18 @@ _AUTHORED_RAIN = frozenset({
 # Shaders that declare more parameters in the RT build, and the preset pair
 # that spells out the difference. Record_Player goes from 34 to 37: the three
 # mdf_classicize.RT_ONLY_PROPS drops on the way back. Only shaders whose two
-# presets are a clean superset belong here — the Emissive pair, for one, was
-# dumped from different materials and does not describe a build difference.
+# presets are a clean superset belong here.
 RT_PROPERTY_PRESETS = {
     "record_player.mmtr": "Character.json",
 }
+
+# Classic Env_Emissive on a lamp is the full 42-parameter table and eight
+# texture slots, including the rain maps. The ray tracing shader declares
+# 24 parameters and five textures. Leaving either classic list in the file
+# makes the game refuse the whole material file: the body draws nothing,
+# the head is a different file so it still draws, and switching the outfit
+# freezes.
+_REALIGN_MMTR = frozenset({"env_emissive.mmtr"})
 
 _GAME = "RE2RT"
 _CLASSIC_GAME = "RE2"
@@ -103,6 +111,27 @@ def _add_rt_properties(mat, file_re_mdf) -> int:
     )
 
 
+def _realign_shader(mat, file_re_mdf) -> int:
+    """Fit a stock shader to the parameter list its RT build declares."""
+    base = mdf_presets.mmtr_base(mat.mmtrPath)
+    if base not in _REALIGN_MMTR:
+        return 0
+    preset_name = mdf_presets.PRESET_BY_MMTR.get(base)
+    if not preset_name:
+        return 0
+    rt_preset = mdf_presets.load_preset(_GAME, preset_name)
+    added = mdf_presets.align_properties_to_preset(
+        mat,
+        mdf_presets.load_preset(_CLASSIC_GAME, preset_name),
+        rt_preset,
+        file_re_mdf,
+    )
+    if added < 0:
+        return added
+    mdf_presets.align_textures_to_preset(mat, rt_preset, file_re_mdf)
+    return added
+
+
 def _upgrade_in_place(mat, file_re_mdf) -> tuple[int, int, int, int]:
     """Set the RT flag, shader type and parameters on a kept-shader material."""
     before_flags = int(mat.flags.asInt32)
@@ -111,6 +140,8 @@ def _upgrade_in_place(mat, file_re_mdf) -> tuple[int, int, int, int]:
         mat.flags.asInt32 = before_flags | SSS_PROFILE_USED_FLAG
     mat.shaderType = SHADER_TYPE_TO_RT.get(before_shader, before_shader)
     added = _add_rt_properties(mat, file_re_mdf)
+    if added == 0:
+        added = _realign_shader(mat, file_re_mdf)
     rtex_hits = 0
     for tex in mat.textureList:
         old = tex.texturePath or ""

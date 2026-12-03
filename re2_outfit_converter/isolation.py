@@ -8,6 +8,7 @@ from pathlib import Path
 
 from .analyzer import AnalysisResult
 from .character import CLAIRE_PROFILE, CharacterProfile
+from .paths import engine_dir, engine_path, mesh_roots, resolve_ci
 from .outfits import (
     CLAIRE_FACE_IDS,
     CLAIRE_OUTFIT_BY_BODY_ID,
@@ -16,11 +17,11 @@ from .outfits import (
     LEON_FACE_IDS,
     LEON_OUTFIT_BY_BODY_ID,
     LEON_SHARED_IDS,
+    PAK_CHAIN_STEMS,
     RESERVED_MESH_IDS,
     Outfit,
     patchable,
 )
-from .paths import engine_dir, engine_path, mesh_roots, resolve_ci
 from .reports import ConversionError, ConversionReport
 
 
@@ -228,7 +229,10 @@ def isolate_claire_face_hair(
             root_dir = resolve_ci(staging, root)
             if root_dir is not None:
                 rename_entries(
-                    root_dir, staging, face_src, face_priv, rename_map, report)
+                    root_dir, staging, face_src, face_priv, rename_map, report,
+                    register_dir_prefix=True,
+                    keep_unshipped_same_id=True,
+                )
         alias_standard_mesh_paths(
             staging, face_src, face_priv, rename_map, report, profile=profile)
         report.rename_ops.append(
@@ -601,6 +605,9 @@ def _retarget_unshipped_folder_paths(
     new_dir: str,
     old_id: str,
     rename_map: dict[str, str],
+    *,
+    shipped_basenames: set[str] | None = None,
+    keep_unshipped_same_id: bool = False,
 ) -> None:
     """Move custom paths under ``old_dir``. Leave pak textures the mod did not ship.
 
@@ -630,6 +637,15 @@ def _retarget_unshipped_folder_paths(
             base = low.rsplit("/", 1)[-1]
             if _keep_unshipped_vanilla_texture(base, old_id):
                 continue
+            # A face folder holds the pak's own pl1050_RTT and blend maps.
+            # Those stay. A custom pl1060_Face map, and a pl1050_Face map
+            # this package actually shipped, follow the private folder.
+            if (
+                keep_unshipped_same_id
+                and base.startswith(old_id.lower())
+                and base not in (shipped_basenames or set())
+            ):
+                continue
             new_text = new_dir + text[idx + len(old_l):]
             if idx:
                 new_text = text[:idx] + new_text
@@ -645,18 +661,59 @@ def _retarget_unshipped_folder_paths(
             known.add(low)
 
 
+def private_body_chain_id(
+    root_dir: Path,
+    old_id: str,
+    chain_ids: dict[str, str] | None = None,
+) -> str:
+    """A pl18xx id for a body chain that must not take a pak chain name.
+
+    ``chain_ids`` is shared across mesh roots. The base tree and the
+    streaming tree have to pick the same id, or the prefab follows one
+    file and the other root keeps a different name.
+    """
+    cache = chain_ids if chain_ids is not None else {}
+    cached = cache.get(old_id.lower())
+    if cached:
+        return cached
+    reserved = set(RESERVED_MESH_IDS)
+    if root_dir.is_dir():
+        for entry in root_dir.iterdir():
+            match = re.match(r"(pl[0-9]\d{3})", entry.name, re.IGNORECASE)
+            if match:
+                reserved.add(match.group(1).lower())
+    chosen = allocate_extra_private_id(old_id, reserved, "body-chain")
+    cache[old_id.lower()] = chosen
+    return chosen
+
+
 def rename_entries(root_dir: Path, staging: Path, old_id: str, new_id: str,
                     rename_map: dict[str, str],
                     report: ConversionReport,
                     *,
                     remap_materials: bool = True,
-                    register_dir_prefix: bool = False) -> None:
+                    register_dir_prefix: bool = False,
+                    keep_unshipped_same_id: bool = False,
+                    chain_ids: dict[str, str] | None = None) -> None:
+    if chain_ids is None:
+        chain_ids = {}
     for entry in sorted(root_dir.iterdir()):
         name_low = entry.name.lower()
         if not (name_low == old_id or name_low.startswith(old_id + ".")
                 or name_low.startswith(old_id + "_")):
             continue
-        new_name = new_id + entry.name[len(old_id):]
+        # pl1005.chain is Noir's necktie. Check that before the destination
+        # exists test: a pak file already on disk must not keep this chain
+        # on the source id, where the leftover pass deletes it.
+        if ".chain" in name_low and (
+            new_id.lower() + ".chain"
+        ) in PAK_CHAIN_STEMS:
+            new_name = (
+                private_body_chain_id(root_dir, old_id, chain_ids)
+                + entry.name[len(old_id):]
+            )
+        else:
+            new_name = new_id + entry.name[len(old_id):]
         dest = entry.with_name(new_name)
         if dest.exists():
             report.warnings.append(
@@ -674,8 +731,15 @@ def rename_entries(root_dir: Path, staging: Path, old_id: str, new_id: str,
                 and old_dir and new_dir and old_dir != new_dir
                 and len(old_dir) == len(new_dir)
             ):
+                shipped = {
+                    path.name.lower()
+                    for path in dest.rglob("*")
+                    if path.is_file()
+                }
                 _retarget_unshipped_folder_paths(
                     staging, old_dir, new_dir, old_id, rename_map,
+                    shipped_basenames=shipped,
+                    keep_unshipped_same_id=keep_unshipped_same_id,
                 )
             for rel in sorted(originals):
                 moved = dest / rel

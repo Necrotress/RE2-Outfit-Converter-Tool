@@ -91,11 +91,14 @@ def convert_mesh_ids(staging: Path, _analysis: AnalysisResult,
     if old_id == new_id:
         return
     profile = target.profile or source.profile or CLAIRE_PROFILE
+    chain_ids: dict[str, str] = {}
     for root in mesh_roots(profile):
         root_dir = resolve_ci(staging, root)
         if root_dir is not None:
-            rename_entries(root_dir, staging, old_id, new_id, rename_map, report,
-                           register_dir_prefix=True)
+            rename_entries(
+                root_dir, staging, old_id, new_id, rename_map, report,
+                register_dir_prefix=True, chain_ids=chain_ids,
+            )
 
 
 def purge_source_body_meshes(
@@ -347,31 +350,26 @@ def _retarget_one_custom_body(
 
 def sync_streaming_meshes(staging: Path, target: Outfit,
                            report: ConversionReport) -> None:
-    """Ensure mesh folders exist under both sectionroot and streaming roots.
+    """Copy a mesh id across when the mod already ships both mesh roots.
 
-    RE2 loads low-res from sectionroot and high-res from streaming/sectionroot.
-    Mods often ship only one; converting into another outfit (e.g. Elza→Noir)
-    then blends mod textures with vanilla target textures and looks broken.
+    RE2 reads ``sectionroot`` and ``streaming/sectionroot`` as a pair. A mod
+    that ships only one of them is left that way. Creating the missing root
+    copies every mesh a second time, and the copy is the same bytes, so the
+    archive doubles without a higher-resolution image.
+
+    When both roots are already present and one id is missing on one side,
+    that id is copied across so the two trees stay in step.
     """
     profile = target.profile or CLAIRE_PROFILE
     roots = mesh_roots(profile)
     section = resolve_ci(staging, roots[0])
     stream = resolve_ci(staging, roots[1])
 
-    if section is not None and stream is None:
-        stream = staging / roots[1]
-        stream.mkdir(parents=True, exist_ok=True)
-    elif stream is not None and section is None:
-        section = staging / roots[0]
-        section.mkdir(parents=True, exist_ok=True)
-
-    if section is None and stream is None:
+    if section is None or stream is None:
         return
 
-    sec_by = ({c.name.lower(): c for c in section.iterdir()}
-              if section is not None else {})
-    str_by = ({c.name.lower(): c for c in stream.iterdir()}
-              if stream is not None else {})
+    sec_by = {c.name.lower(): c for c in section.iterdir()}
+    str_by = {c.name.lower(): c for c in stream.iterdir()}
     names = sorted(set(sec_by) | set(str_by))
     prefix = profile.player_root[:3]  # pl1 / pl0
 
@@ -380,14 +378,14 @@ def sync_streaming_meshes(staging: Path, target: Outfit,
             continue
         sec_item = sec_by.get(name_low)
         str_item = str_by.get(name_low)
-        if sec_item is not None and str_item is None and stream is not None:
+        if sec_item is not None and str_item is None:
             dest = stream / sec_item.name
             if sec_item.is_dir():
                 shutil.copytree(sec_item, dest)
             else:
                 shutil.copy2(sec_item, dest)
             report.rename_ops.append(f"mirrored to streaming: {sec_item.name}")
-        elif str_item is not None and sec_item is None and section is not None:
+        elif str_item is not None and sec_item is None:
             dest = section / str_item.name
             if str_item.is_dir():
                 shutil.copytree(str_item, dest)

@@ -10,6 +10,12 @@ from re2_outfit_converter import settings as settings_mod
 from re2_outfit_converter.outfits import CLAIRE_OUTFIT_BY_KEY
 
 
+def test_normalize_ui_mode_defaults_to_outfit():
+    assert settings_mod.normalize_settings({})["ui_mode"] == "outfit"
+    assert settings_mod.normalize_settings({"ui_mode": "build"})["ui_mode"] == "build"
+    assert settings_mod.normalize_settings({"ui_mode": "nope"})["ui_mode"] == "outfit"
+
+
 def test_normalize_drops_the_old_confirm_and_menu_flags():
     out = settings_mod.normalize_settings({
         "skip_same_outfit_popup": True,
@@ -105,6 +111,14 @@ def test_outfit_menu_label_is_name_or_tag():
     assert tag == "[Elza]"
     assert elza.name not in tag
     assert settings_mod.outfit_from_menu_label(cfg, tag) is elza
+
+
+def test_a_custom_tag_does_not_steal_another_menu_label():
+    cfg = settings_mod.normalize_settings({})
+    cfg["menu_outfit_labels"] = "name"
+    cfg["outfit_tags"]["jacket"] = "Noir"
+    noir = CLAIRE_OUTFIT_BY_KEY["noir"]
+    assert settings_mod.outfit_from_menu_label(cfg, "Noir") is noir
 
 
 def test_load_prefers_newer_mtime(tmp_path: Path, monkeypatch):

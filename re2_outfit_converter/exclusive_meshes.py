@@ -229,3 +229,55 @@ def ensure_exclusive_part_mesh_hide(
         report.warnings.append(
             f"Failed to seed {exclusive_id} for {target.name} costume preview."
         )
+        return
+    # The chain sits beside the player folder (pl1605.chain), not inside the
+    # hair folder, so the mesh copy above leaves it behind. Noir and Military
+    # load pl1075.chain / pl1071.chain from the pak prefab. Without this copy
+    # the hat chain stays and the custom hair does not move.
+    _copy_sidecar_chain(
+        staging, src_id, exclusive_id, report, note, profile)
+
+
+def _chain_file(folder: Path, chain_id: str) -> Path | None:
+    """``pl1605.chain.21`` is the chain. ``pl1605.chain.21_b`` is a backup."""
+    prefix = chain_id.lower() + ".chain"
+    for entry in folder.iterdir():
+        if not entry.is_file():
+            continue
+        name = entry.name.lower()
+        if name != prefix and not name.startswith(prefix + "."):
+            continue
+        if name != prefix and not entry.name.rsplit(".", 1)[-1].isdigit():
+            continue
+        return entry
+    return None
+
+
+def _copy_sidecar_chain(
+    staging: Path,
+    src_id: str,
+    dest_id: str,
+    report: ConversionReport,
+    note: str,
+    profile: CharacterProfile,
+) -> None:
+    from .hair_prefabs import resolve_hair_chain_id
+
+    chain_id = resolve_hair_chain_id(staging, src_id, profile=profile)
+    if not chain_id or chain_id.lower() == dest_id.lower():
+        return
+    for root in mesh_roots(profile):
+        root_dir = resolve_ci(staging, root)
+        if root_dir is None or not root_dir.is_dir():
+            continue
+        src = _chain_file(root_dir, chain_id)
+        if src is None:
+            continue
+        dest = root_dir / (dest_id + src.name[len(chain_id):])
+        if dest.exists():
+            continue
+        shutil.copy2(src, dest)
+        report.rename_ops.append(
+            f"exclusive preview hide: {src.name}  ->  "
+            f"{dest.relative_to(staging).as_posix()} ({note})"
+        )

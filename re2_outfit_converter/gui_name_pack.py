@@ -31,20 +31,8 @@ DIM = "#9a9a9a"
 CONVERT = "#0f766e"
 CONVERT_HOVER = "#0d9488"
 
-_BLURBS = {
-    "claire": (
-        "Jacket, Tank Top, Classic Jacket, and Classic Tank Top "
-        "share one name file in Fluffy with Leon's outfits. Set names "
-        "here together so separate mods don't overwrite each other. "
-        "Leave a box blank to keep the vanilla name."
-    ),
-    "leon": (
-        "Casual, Police, Classic Police (and Injured variants) share "
-        "one name file in Fluffy with Claire's outfits. Set names here "
-        "together so separate mods don't overwrite each other. Leave a "
-        "box blank to keep the vanilla name."
-    ),
-}
+_BLURB = "These slots share one name. Blank keeps the original."
+_BLURBS = {"claire": _BLURB, "leon": _BLURB}
 
 # (button label, RRGGBB, preview hex). Every chip writes <COLOR RRGGBB>.
 NAME_COLOR_SWATCHES: tuple[tuple[str, str, str], ...] = (
@@ -169,18 +157,6 @@ def open_name_pack_dialog(
     ctk.CTkOptionMenu(
         build_row, variable=build_var, values=list(GAME_BUILDS), width=150,
     ).pack(side="left", padx=(8, 0))
-    ctk.CTkLabel(
-        body,
-        text=(
-            "Classic writes natives/x64 .msg.14. "
-            "Ray tracing writes natives/stm .msg.50397457, the file the game loads."
-        ),
-        text_color=DIM,
-        font=ctk.CTkFont(size=11),
-        anchor="w",
-        justify="left",
-        wraplength=400,
-    ).grid(row=2, column=0, sticky="ew", padx=10, pady=(0, 6))
 
     char_row = ctk.CTkFrame(body, fg_color="transparent")
     char_row.grid(row=3, column=0, sticky="w", padx=10, pady=(0, 8))
@@ -215,7 +191,7 @@ def open_name_pack_dialog(
     swatch_row.pack(anchor="w", pady=(2, 0))
     ctk.CTkLabel(
         color_row,
-        text="Click a name, then a color.  <COLOR FF4040>Name</COLOR>",
+        text="Click a name, then a color.",
         text_color=DIM,
         font=ctk.CTkFont(size=11),
         anchor="w",

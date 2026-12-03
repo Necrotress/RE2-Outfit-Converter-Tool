@@ -55,6 +55,24 @@ def test_remap_prefers_incoming_when_target_preview_exists(tmp_path: Path):
     assert any("Replaced existing costume preview" in w for w in report.warnings)
 
 
+def test_another_costumes_preview_is_not_swept_onto_the_target(tmp_path: Path):
+    staging = tmp_path / "stage"
+    ui = staging / UI_ROOT
+    (ui / "tex").mkdir(parents=True)
+    (ui / "tex" / "ui0601_01_00_iam.tex.10").write_bytes(b"jacket-tex")
+    (ui / "tex" / "ui0601_01_02_iam.tex.10").write_bytes(b"tank-tex")
+    (ui / "tex" / "ui0601_01_07_iam.tex.10").write_bytes(b"noir-tex")
+    convert_costume_ui(
+        staging,
+        [CLAIRE_OUTFIT_BY_KEY["jacket"]],
+        CLAIRE_OUTFIT_BY_KEY["tanktop"],
+        {},
+        ConversionReport(),
+    )
+    assert (ui / "tex" / "ui0601_01_02_iam.tex.10").read_bytes() == b"jacket-tex"
+    assert (ui / "tex" / "ui0601_01_07_iam.tex.10").read_bytes() == b"noir-tex"
+
+
 def test_jacket_to_tank_delete_tank_keeps_jacket_preview(tmp_path: Path):
     """End-to-end: Jacket→Tank + Delete Tank ships Jacket preview on Tank id."""
     root = _dual_preview_mod(tmp_path)

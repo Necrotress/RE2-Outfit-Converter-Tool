@@ -275,10 +275,10 @@ def _retarget_extras_to_id(
 ) -> None:
     """Rename extra figure files onto ``new_id``; preferred source id wins."""
     scene_re = _figure_scene_re(figure_prefix)
-    # Process preferred id first so it overwrites a stale target-frame file.
+    # Preferred last, so a second extra cannot replace the file it wrote.
     ordered = sorted(
         present,
-        key=lambda item: (0 if item[1] == preferred_id else 1, item[0].name),
+        key=lambda item: (1 if item[1] == preferred_id else 0, item[0].name),
     )
     for path, old_id, _kind in ordered:
         if old_id == new_id:
@@ -344,7 +344,7 @@ def _promote_extras_to_base_figure(
     scene_stem, pfb_stem = stems
     ordered = sorted(
         present,
-        key=lambda item: (0 if item[1] == preferred_id else 1, item[0].name),
+        key=lambda item: (1 if item[1] == preferred_id else 0, item[0].name),
     )
     promoted = 0
     for path, _old_id, kind in ordered:
@@ -695,8 +695,8 @@ def _sync_base_figure_asset_stems(
             stem = m.group(1).lower()
             if stem == profile.player_root.lower():
                 continue
-            # Body physics sidecars share the player digit family (pl1 / pl0).
-            if stem.startswith(profile.player_root[:3].lower()):
+            # Body physics sidecars share the body id prefix (pl100 / pl000).
+            if stem.startswith(profile.player_root[:5].lower()):
                 want_body_chain = m.group(1)
                 break
         if want_body_chain:

@@ -47,6 +47,7 @@ _HAIR_RT = {
     "b": "pl1071/pl1071",
 }
 _HAIR_RT_DEFAULT = "pl1070/pl1070"
+_PAK_HAIR_IDS = frozenset({"pl1070", "pl1071", "pl1075"})
 # Every Claire costume except '98 draws this mesh. The neck is on it.
 _SHARED_FACE = "pl1050/pl1050"
 _FACE_MESH = "pl1050/pl1050.mesh"
@@ -99,10 +100,14 @@ def mount_claire_costume_parts(
     # Addons replace the classic mesh and omit the prefab, so the loop
     # above never sees them. Elza is the default slot.
     for player in _claire_player_dirs(natives):
-        _drop_all_suits_face(player, report)
-        if face_slot and not saw_face:
+        # A set that already replaces several bodies shipped this head for
+        # each of them. One costume still must not change the other heads.
+        wardrobe = _shared_face_is_for_this_wardrobe(player)
+        if not wardrobe:
+            _drop_all_suits_face(player, report)
+        if face_slot and not saw_face and not wardrobe:
             _write_loose_face_prefab(staging, player, face_slot, report)
-        if not saw_face:
+        if not saw_face and not wardrobe:
             _leave_shared_face(
                 player, "pl1050/pl1060.mesh", report, "loose face",
             )
@@ -186,6 +191,11 @@ def _claire_player_dirs(natives: Path) -> list[Path]:
 
 
 _SHARED_FACE_ID = "pl1050"
+# Claire bodies a loose pl1050 head would otherwise be pulled off of.
+_CLAIRE_BODY_IDS = (
+    "pl1000", "pl1001", "pl1002", "pl1003",
+    "pl1004", "pl1005", "pl1006",
+)
 # Loose copies of these filenames replace the pak face on every costume.
 # alb is checked after albm so the longer role wins.
 _SHARED_FACE_TEX_ROLES = ("albm", "nrmr", "atos", "alb")
@@ -229,6 +239,20 @@ def _shared_face_mesh(folder: Path) -> Path | None:
     return None
 
 
+def _shared_face_is_for_this_wardrobe(player: Path) -> bool:
+    """True when this folder already replaces more than one costume body."""
+    if not player.is_dir():
+        return False
+    found = 0
+    for body_id in _CLAIRE_BODY_IDS:
+        folder = _child(player, body_id)
+        if folder is not None and _mesh_named(folder, body_id) is not None:
+            found += 1
+            if found >= 2:
+                return True
+    return False
+
+
 def _drop_all_suits_face(player: Path, report) -> None:
     """Keep a shipped face off the pak head every other costume uses.
 
@@ -270,6 +294,12 @@ def _privatize_shared_head(
         return None
     if existing:
         mesh_src.unlink()
+        shared_mdf = _file_named(folder, _SHARED_FACE_ID, "mdf2")
+        if shared_mdf is not None:
+            if _file_named(folder, priv, "mdf2") is not None:
+                shared_mdf.unlink()
+            else:
+                _rename_stem(shared_mdf, priv)
         report.warnings.append(
             f"Removed shared {mesh_src.name} so other outfits keep their "
             f"head. This costume still loads {folder.name}/{priv}."
@@ -303,11 +333,18 @@ def _mesh_named(folder: Path, stem: str) -> Path | None:
     return _file_named(folder, stem, "mesh")
 
 
+def _real_version(path: Path) -> bool:
+    """A game file ends in a numeric version. ``.10_b`` is an author backup."""
+    return path.name.rsplit(".", 1)[-1].isdigit()
+
+
 def _file_named(folder: Path, stem: str, kind: str) -> Path | None:
     prefix = f"{stem.lower()}.{kind}."
     for path in folder.iterdir():
         if path.is_file() and path.name.lower().startswith(prefix):
             if kind == "mesh" and "blend" in path.name.lower():
+                continue
+            if not _real_version(path):
                 continue
             return path
     return None
@@ -520,7 +557,7 @@ def _mount_loose_chain(player: Path, src_stem: str, dest_stem: str, report) -> N
     prefix = src_stem.lower() + "."
     hits = [
         p for p in player.iterdir()
-        if p.is_file() and p.name.lower().startswith(prefix)
+        if p.is_file() and p.name.lower().startswith(prefix) and _real_version(p)
     ]
     if not hits:
         return
@@ -545,7 +582,9 @@ def _copy_part(
     prefab_name = prefab.name
     mesh_src = _referenced_file(player, strings, ".mesh")
     if mesh_src is None:
-        if kind == "hair":
+        if kind == "hair" and not _write_pak_hair_redirect(
+            prefab, slot, strings, report,
+        ):
             _write_texture_hair_prefab(
                 staging, player, strings, prefab, slot, report,
             )
@@ -603,6 +642,17 @@ def _copy_part(
         chain_rel = mesh_rel.split("/", 1)[0]
         chain_dest = _dest_file(player, chain_rel, chain_src)
         copied = _copy_if_different(chain_src, chain_dest) or copied
+    # Noir's pak hair is a hat (Hat_Mat). A ponytail (Hair2, no hat) needs
+    # its own prefab or the second clump never draws. The mesh names stay
+    # as authored so they match that prefab. A hat still takes the pak name.
+    if kind == "hair" and _ponytail_mesh(mesh_dest):
+        _write_external_hair_prefab(
+            prefab, slot, mesh_dest, strings, player, report,
+        )
+    elif kind == "hair":
+        _bind_hair_materials_to_slot(
+            mesh_dest, mdf_dest, mesh_rel.split("/", 1)[0], report,
+        )
     if copied:
         report.warnings.append(
             f"{prefab_name}: RTX loads {mesh_rel}.mesh, "
@@ -644,7 +694,125 @@ def _is_under(path: Path, root: Path) -> bool:
 _PAK_HAIR_MESH = "pl1000/pl1070/pl1070.mesh"
 _PAK_HAIR_MDF = "pl1000/pl1070/pl1070.mdf2"
 _PAK_HAIR_CHAIN = "pl1000/pl1070.chain"
+_PAK_HAIR_CHAIN_IDS = frozenset({"pl1070", "pl1071", "pl1075"})
 _HAIR_MAT_SUFFIXES = ("_Hair_Mat", "_Hair2_Mat", "_Hair3_Mat")
+
+
+def _ponytail_mesh(mesh: Path) -> bool:
+    """True when the mesh is a ponytail rather than the slot's hat."""
+    if not mesh.is_file():
+        return False
+    if _mesh_material_named(mesh, "_Hat_Mat"):
+        return False
+    return _mesh_material_named(mesh, "_Hair2_Mat") is not None
+
+
+def _bind_hair_materials_to_slot(
+    mesh: Path,
+    mdf: Path | None,
+    pak_id: str,
+    report,
+) -> None:
+    """Shorten a custom hair material so the pak prefab name binds it.
+
+    ``pl1075_Hair_Mat`` is what Noir's prefab looks up. A longer authored
+    name stays in the file and the mesh draws with no texture.
+    """
+    if not mesh.is_file():
+        return
+    try:
+        data = bytearray(mesh.read_bytes())
+    except OSError:
+        return
+    renamed: list[tuple[str, str]] = []
+    for suffix in ("_Hair3_Mat", "_Hair2_Mat", "_Hair_Mat"):
+        found = _mesh_material_named_in(data, suffix)
+        target = f"{pak_id}{suffix}"
+        if not found or found == target or len(target) > len(found):
+            continue
+        _shorten_ascii(data, found, target)
+        renamed.append((found, target))
+    if not renamed:
+        return
+    mesh.write_bytes(data)
+    if mdf is not None and mdf.is_file():
+        try:
+            mdf_data = bytearray(mdf.read_bytes())
+        except OSError:
+            mdf_data = None
+        if mdf_data is not None:
+            for old, new in renamed:
+                _shorten_utf16(mdf_data, old, new)
+                old_h = struct.pack("<I", material_name_hash(old))
+                new_h = struct.pack("<I", material_name_hash(new))
+                if old_h != new_h and old_h in mdf_data:
+                    at = mdf_data.find(old_h)
+                    mdf_data[at:at + 4] = new_h
+            mdf.write_bytes(mdf_data)
+    report.warnings.append(
+        f"{mesh.name}: hair material {renamed[0][0]} -> {renamed[0][1]}"
+    )
+
+
+def _shorten_ascii(data: bytearray, old: str, new: str) -> None:
+    old_b = old.encode("ascii")
+    new_b = new.encode("ascii")
+    start = 0
+    while True:
+        at = data.find(old_b + b"\x00", start)
+        if at < 0:
+            return
+        data[at:at + len(new_b)] = new_b
+        data[at + len(new_b)] = 0
+        start = at + len(old_b) + 1
+
+
+def _shorten_utf16(data: bytearray, old: str, new: str) -> None:
+    old_b = old.encode("utf-16le")
+    new_b = new.encode("utf-16le")
+    start = 0
+    while True:
+        at = data.find(old_b + b"\x00\x00", start)
+        if at < 0:
+            return
+        data[at:at + len(new_b)] = new_b
+        data[at + len(new_b)] = 0
+        data[at + len(new_b) + 1] = 0
+        start = at + len(old_b) + 2
+
+
+def _mesh_material_named_in(data: bytes, suffix: str) -> str | None:
+    """Material name in mesh bytes, such as ``pl2005_Hair_Mat``."""
+    if len(data) < 128 or data[:4] != b"MESH":
+        return None
+    name_count = struct.unpack_from("<H", data, 18)[0]
+    name_off = struct.unpack_from("<Q", data, 24 + 12 * 8)[0]
+    if not name_count or name_count > 4096:
+        return None
+    if name_off < 0 or name_off + name_count * 8 > len(data):
+        return None
+    want = suffix.lower()
+    for index in range(name_count):
+        at = struct.unpack_from("<Q", data, name_off + index * 8)[0]
+        if at <= 0 or at >= len(data):
+            continue
+        end = data.find(b"\x00", at)
+        if end < 0:
+            continue
+        text = data[at:end].decode("utf-8", "replace")
+        low = text.lower()
+        if low.startswith("pl") and low.endswith(want):
+            return text
+    return None
+
+
+def _mesh_material_named(mesh: Path, suffix: str) -> str | None:
+    """Material name in a mesh, such as ``pl2005_Hair_Mat``."""
+    try:
+        data = mesh.read_bytes()
+    except OSError:
+        return None
+    return _mesh_material_named_in(data, suffix)
 
 
 def _authored_mat(strings: list[str], suffix: str) -> str | None:
@@ -711,15 +879,24 @@ def _write_external_hair_prefab(
     data = _replace_utf16(data, _PAK_HAIR_MDF, mdf_rel)
     if data is None:
         return
-    chain_src = _referenced_file(player, strings, ".chain")
-    if chain_src is not None:
-        chain_rel = _authored_player_rel(strings, ".chain")
-        if chain_rel and len(chain_rel) == len(_PAK_HAIR_CHAIN):
-            patched = _replace_utf16(data, _PAK_HAIR_CHAIN, chain_rel)
-            if patched is not None:
-                data = patched
+    chain_rel = _authored_player_rel(strings, ".chain")
+    chain_id = (_authored_chain_id(strings) or "").lower()
+    chain_on_disk = _referenced_file(player, strings, ".chain") is not None
+    pak_chain = chain_id in _PAK_HAIR_CHAIN_IDS
+    if (
+        chain_rel
+        and len(chain_rel) == len(_PAK_HAIR_CHAIN)
+        and (chain_on_disk or pak_chain)
+    ):
+        patched = _replace_utf16(data, _PAK_HAIR_CHAIN, chain_rel)
+        if patched is not None:
+            data = patched
     for suffix in _HAIR_MAT_SUFFIXES:
-        authored = _authored_mat(strings, suffix)
+        # The classic prefab can name a different material than the mesh.
+        # Ray tracing binds by that name, so the mesh name wins.
+        authored = _mesh_material_named(mesh_src, suffix) or _authored_mat(
+            strings, suffix,
+        )
         vanilla = f"pl1070{suffix}"
         if authored and len(authored) == len(vanilla):
             patched = _replace_utf16(data, vanilla, authored)
@@ -848,7 +1025,7 @@ def _find_versioned(player: Path, rel: str) -> Path | None:
     prefix = stem.lower() + "."
     hits = [
         p for p in folder.iterdir()
-        if p.is_file() and p.name.lower().startswith(prefix)
+        if p.is_file() and p.name.lower().startswith(prefix) and _real_version(p)
     ]
     return hits[0] if hits else None
 
@@ -857,7 +1034,9 @@ def _sibling(mesh: Path, kind: str) -> Path | None:
     stem = mesh.name.split(".", 1)[0]
     hits = [
         p for p in mesh.parent.iterdir()
-        if p.is_file() and p.name.lower().startswith(f"{stem.lower()}.{kind}.")
+        if p.is_file()
+        and p.name.lower().startswith(f"{stem.lower()}.{kind}.")
+        and _real_version(p)
     ]
     return hits[0] if hits else None
 
@@ -922,6 +1101,38 @@ def _load_slot_template(kind: str, slot: str) -> bytes | None:
     if slot == "8":
         return data
     return _replace_utf16(data, "costume_8", f"costume_{slot}")
+
+
+def _rtt_path(data: bytes) -> str | None:
+    """Full ``.../plXXXX_RTT.rtex`` path, when the file names one."""
+    for text in _utf16_strings(data):
+        if text.endswith("_RTT.rtex"):
+            return text
+    return None
+
+
+def _authored_rtt_is_rt(player: Path, rtt_path: str) -> bool:
+    """True when the mod shipped a ray-tracing ``.rtex.5`` for this path."""
+    name = rtt_path.replace("\\", "/").rsplit("/", 1)[-1]
+    if not name.lower().endswith(".rtex"):
+        return False
+    stem = name[:-len(".rtex")]
+    if not player.is_dir():
+        return False
+    prefix = stem.lower() + ".rtex."
+    for path in player.rglob("*"):
+        if not path.is_file() or not path.name.lower().startswith(prefix):
+            continue
+        ver = path.name.rsplit(".", 1)[-1]
+        if ver.isdigit() and int(ver) >= 5:
+            return True
+        try:
+            header = path.read_bytes()[:8]
+        except OSError:
+            continue
+        if header[:4] == b"RTEX" and int.from_bytes(header[4:8], "little") >= 5:
+            return True
+    return False
 
 
 def _face_mat_in(path: Path) -> str | None:
@@ -1000,6 +1211,22 @@ def _write_rt_face_prefab(
                 patched = patched.replace(old_h, new_h)
             mdf_src.write_bytes(patched)
         mdf_mat = mesh_mat
+    # A moved face keeps a classic .rtex.4 capture. Ray tracing reads
+    # .rtex.5, so that path drops the whole head and the outfit change
+    # freezes. The pak capture stays; the albedo is the private texture.
+    if mdf_src is not None:
+        template_rtt = _rtt_path(data)
+        authored_rtt = _rtt_path(mdf_src.read_bytes())
+        if (
+            template_rtt
+            and authored_rtt
+            and template_rtt != authored_rtt
+            and len(template_rtt) == len(authored_rtt)
+            and not _authored_rtt_is_rt(mesh_src.parent.parent, authored_rtt)
+        ):
+            patched = _replace_utf16(mdf_src.read_bytes(), authored_rtt, template_rtt)
+            if patched is not None:
+                mdf_src.write_bytes(patched)
     mat = mesh_mat or mdf_mat
     if mat and mat != _FACE_MAT:
         if len(mat) != len(_FACE_MAT):
@@ -1070,6 +1297,70 @@ def _claire_parts_dir(staging: Path) -> Path:
     )
     dest.mkdir(parents=True, exist_ok=True)
     return dest
+
+
+def _write_pak_hair_redirect(
+    prefab: Path, slot: str, strings: list[str], report,
+) -> bool:
+    """Keep a pak ponytail when this costume's prefab already names it.
+
+    Noir's pak hair is the hat (``pl1075``). A prefab that names
+    ``pl1070`` and ships no mesh is asking for the ponytail. Ray tracing
+    ignores the classic prefab, so the hat stays until a ``.pfb.17``
+    says ``pl1070``. A private material on that same prefab is the
+    recolor (the blonde albedo). The ponytail mesh stays; the material
+    path has to stay with it or the costume screen draws the pak color.
+    """
+    rel = _authored_player_rel(strings, ".mesh")
+    if not rel:
+        return False
+    bits = rel.split("/")
+    if len(bits) < 2:
+        return False
+    hair_id = bits[-2]
+    stem = bits[-1].split(".", 1)[0]
+    if hair_id.lower() not in _PAK_HAIR_IDS or stem.lower() != hair_id.lower():
+        return False
+    pak_id = _HAIR_RT.get(slot, _HAIR_RT_DEFAULT).split("/", 1)[0]
+    if hair_id.lower() == pak_id.lower():
+        return False
+    data = _load_slot_template("hair", slot)
+    if data is None:
+        report.warnings.append(
+            f"{prefab.name}: ray tracing hair template is missing; "
+            f"{pak_id} was left alone."
+        )
+        return False
+    if hair_id.lower() != "pl1070":
+        swapped = _replace_utf16(data, "pl1070", hair_id)
+        if swapped is None:
+            return False
+        data = swapped
+    authored_mdf = _authored_player_rel(strings, ".mdf2")
+    template_mdf = _authored_player_rel(_utf16_strings(data), ".mdf2")
+    material = ""
+    if (
+        authored_mdf
+        and template_mdf
+        and authored_mdf.lower() != template_mdf.lower()
+    ):
+        if len(authored_mdf) != len(template_mdf):
+            report.warnings.append(
+                f"{prefab.name}: hair material {authored_mdf} does not fit "
+                f"the {hair_id} prefab; the pak color was left in place."
+            )
+        else:
+            swapped = _replace_utf16(data, template_mdf, authored_mdf)
+            if swapped is not None:
+                data = swapped
+                material = f" and {authored_mdf}"
+    dest = prefab.with_name(prefab.name.split(".", 1)[0] + ".pfb.17")
+    dest.write_bytes(data)
+    report.warnings.append(
+        f"{prefab.name}: ray tracing loads {hair_id} instead of {pak_id}"
+        f"{material}."
+    )
+    return True
 
 
 def _write_texture_hair_prefab(

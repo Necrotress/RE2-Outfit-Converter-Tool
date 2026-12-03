@@ -11,9 +11,11 @@ way back: the mesh is the truth, so classicize keeps the aligned names.
 
 from __future__ import annotations
 
+import copy
 import math
 import os
 import re
+import struct
 from itertools import combinations
 
 
@@ -102,6 +104,7 @@ def sibling_mesh_path(mdf_src: str, prefer_suffix: str | None = None) -> str | N
         os.path.join(folder, name)
         for name in os.listdir(folder)
         if name.lower().startswith(stem + ".mesh.")
+        and not name.lower().endswith(".1")
     ]
     if not hits:
         return None
@@ -112,8 +115,121 @@ def sibling_mesh_path(mdf_src: str, prefer_suffix: str | None = None) -> str | N
             h for h in pool if os.path.basename(h).lower().endswith(prefer_suffix.lower())
         ]
         if preferred:
-            return preferred[0]
-    return pool[0]
+            return _best_mesh(preferred, stem)
+    return _best_mesh(pool, stem)
+
+
+def _best_mesh(paths: list[str], stem: str) -> str:
+    """The mesh the prefab loads, not a LOD or a second file in the folder."""
+    def rank(path: str) -> tuple:
+        name = os.path.basename(path).lower()
+        head = name.split(".mesh.", 1)[0]
+        return (0 if head == stem else 1, 1 if "lod" in head else 0, name)
+
+    return sorted(paths, key=rank)[0]
+
+
+# File Y is up. A cornea sits on the eye, about 1.58. The disco choker
+# tops out at 1.513, so a slot whose highest vertex is still under the
+# eye line is the band, not the lens.
+_EYE_HEIGHT = 1.55
+_NECK_FLOOR = 1.20
+_NECK_BAND_VERTS = 30
+
+
+def is_neck_band(min_y: float, max_y: float, vert_count: int) -> bool:
+    """True when every vertex sits on the neck, under the eyes."""
+    return (
+        vert_count >= _NECK_BAND_VERTS
+        and min_y >= _NECK_FLOOR
+        and max_y < _EYE_HEIGHT
+    )
+
+
+def _neck_piece_kind(name: str) -> str:
+    """``eyes_out`` or ``tear`` when this slot can be a neck piece."""
+    low = name.lower()
+    if low.endswith("eyes_out_mat"):
+        return "eyes_out"
+    if low.endswith("tearline_mat"):
+        return "tear"
+    return ""
+
+
+def _primary_spans(re_mesh):
+    header = getattr(re_mesh, "lodHeader", None)
+    groups = getattr(header, "lodGroupList", None) or []
+    if not groups:
+        return []
+    mesh_groups = getattr(groups[0], "meshGroupList", None) or []
+    if not mesh_groups:
+        return []
+    group = mesh_groups[0]
+    infos = list(getattr(group, "vertexInfoList", None) or [])
+    if not infos:
+        return []
+    total = int(getattr(group, "vertexCount", 0) or 0)
+    origin = int(infos[0].vertexStartIndex)
+    spans = []
+    for index, info in enumerate(infos):
+        start = int(info.vertexStartIndex)
+        if index + 1 < len(infos):
+            end = int(infos[index + 1].vertexStartIndex)
+        else:
+            end = origin + total
+        if end > start:
+            spans.append((info, start, end))
+    return spans
+
+
+def _vertex_heights(re_mesh, start: int, end: int) -> list[float]:
+    header = getattr(re_mesh, "meshBufferHeader", None)
+    if header is None:
+        return []
+    element = next(
+        (
+            entry for entry in (getattr(header, "vertexElementList", None) or [])
+            if int(getattr(entry, "typing", -1)) == 0
+        ),
+        None,
+    )
+    if element is None:
+        return []
+    buf = bytes(getattr(header, "vertexBuffer", b"") or b"")
+    stride = int(element.stride)
+    base = int(element.posStartOffset)
+    heights = []
+    for vertex in range(start, end):
+        offset = base + vertex * stride
+        if offset + 12 > len(buf) or stride < 12:
+            break
+        _x, height, _z = struct.unpack_from("<3f", buf, offset)
+        heights.append(height)
+    return heights
+
+
+def neck_band_material_names(re_mesh) -> list[str]:
+    """Neck pieces stored under an eye or tear name.
+
+    The disco choker is ``pl1050_Eyes_Out_Mat`` and the strip under it is
+    ``Tearline``. A real cornea and a real tearline sit up at the eye, so
+    those stay on the lens shaders.
+    """
+    names = material_names(re_mesh)
+    heights: dict[str, list[float]] = {}
+    for info, start, end in _primary_spans(re_mesh):
+        index = int(info.materialIndex)
+        if index < 0 or index >= len(names):
+            continue
+        name = names[index]
+        if not _neck_piece_kind(name):
+            continue
+        heights.setdefault(name, []).extend(_vertex_heights(re_mesh, start, end))
+    found = []
+    for name, ys in heights.items():
+        if ys and is_neck_band(min(ys), max(ys), len(ys)):
+            found.append(name)
+    return found
 
 
 def mesh_path_for_mdf(mdf_src: str, prefer_suffix: str | None = None) -> str | None:
@@ -231,20 +347,305 @@ def _index_pairing_is_trustworthy(mdf_names: list[str], mesh_names: list[str]) -
     return displaced * 2 < len(shared)
 
 
+def _shared_names_only_label_empty_slots(
+    mdf_names: list[str], mesh_names: list[str], used_names
+) -> bool:
+    """True when every shared name that moved sits on an empty mesh slot.
+
+    Classic paints the submesh at that index. The name on the material is
+    the empty slot (Skirt on the sock index, Cardigan on the skin index),
+    so ray tracing looks the name up and draws nothing. A shared name that
+    itself has faces is a real swap, and renaming by index would put the
+    wrong shader on it.
+    """
+    if not used_names:
+        return False
+    if len(mdf_names) != len(mesh_names):
+        return False
+    if _names_repeat(mdf_names) or _names_repeat(mesh_names):
+        return False
+    mdf_at = {name: i for i, name in enumerate(mdf_names)}
+    mesh_at = {name: i for i, name in enumerate(mesh_names)}
+    shared = set(mdf_at) & set(mesh_at)
+    if not shared:
+        return False
+    shifted = False
+    for name in shared:
+        if mdf_at[name] == mesh_at[name]:
+            continue
+        if name in used_names:
+            return False
+        shifted = True
+    if not shifted:
+        return False
+    return any(name in used_names and name not in mdf_at for name in mesh_names)
+
+
+def _shader_base(mat) -> str:
+    return os.path.basename(
+        (getattr(mat, "mmtrPath", "") or "").replace("\\", "/")
+    ).lower()
+
+
+def _player_shader(mat) -> bool:
+    base = _shader_base(mat)
+    if not base:
+        return True
+    return "record_player" in base and "hair" not in base
+
+
+def _detail_is_plain(mat) -> bool:
+    for tex in getattr(mat, "textureList", []) or []:
+        kind = (getattr(tex, "textureType", "") or "").lower()
+        if "detail" not in kind or "mask" in kind:
+            continue
+        return "null" in (getattr(tex, "texturePath", "") or "").lower()
+    return True
+
+
+def _copy_texture_paths(dst, src) -> None:
+    by_type = {
+        tex.textureType: tex.texturePath
+        for tex in getattr(src, "textureList", []) or []
+    }
+    seen = set()
+    for tex in getattr(dst, "textureList", []) or []:
+        if tex.textureType in by_type:
+            tex.texturePath = by_type[tex.textureType]
+            seen.add(tex.textureType)
+    for tex in getattr(src, "textureList", []) or []:
+        if tex.textureType not in seen:
+            dst.textureList.append(copy.copy(tex))
+
+
+def _adopt_material(dst, src) -> None:
+    """Use the donor shader and textures. The name is set by the caller."""
+    dst.mmtrPath = getattr(src, "mmtrPath", "")
+    if hasattr(src, "shaderType"):
+        dst.shaderType = src.shaderType
+    src_flags = getattr(getattr(src, "flags", None), "asInt32", None)
+    dst_flags = getattr(dst, "flags", None)
+    if src_flags is not None and hasattr(dst_flags, "asInt32"):
+        dst_flags.asInt32 = src_flags
+    dst.textureList = [copy.copy(tex) for tex in (src.textureList or [])]
+    dst.propertyList = [
+        copy.copy(prop) for prop in (getattr(src, "propertyList", None) or [])
+    ]
+
+
+def _albedo_size(mat, albedo_rank) -> int:
+    if albedo_rank is None:
+        return 0
+    try:
+        return int(albedo_rank(mat) or 0)
+    except OSError:
+        return 0
+
+
+def _apply_donor(mat, donor) -> None:
+    if _shader_base(mat) != _shader_base(donor):
+        _adopt_material(mat, donor)
+    else:
+        _copy_texture_paths(mat, donor)
+
+
+def _give_drawn_slots_the_outfit(
+    mdf, mesh_names, used_names, face_counts=None, albedo_rank=None,
+) -> list[str] | None:
+    """Put each drawn piece on the atlas its size and role can use.
+
+    The jacket mesh is named like a holster and the material at that index
+    is a weapon cover. The repeated cloth atlas is the uniform. A second
+    large atlas goes on the smaller garment, so the skirt is not stuck on
+    the jacket's chart gutters. A tiny piece that was cut off the dress
+    takes the metal map. A body slot that already has the body map keeps
+    it. A cloth detail that is not a flat null is dropped when a plain
+    copy of the same atlas exists, so a strap is not tiled with a weave.
+    """
+    mats = list(getattr(mdf, "materialList", []) or [])
+    counts: dict[str, int] = {}
+    sizes: dict[str, int] = {}
+    for mat in mats:
+        if not _player_shader(mat):
+            continue
+        key = _albedo_key(mat)
+        if not key:
+            continue
+        counts[key] = counts.get(key, 0) + 1
+        sizes.setdefault(key, _albedo_size(mat, albedo_rank))
+    if not counts:
+        return None
+    outfit = max(counts, key=lambda key: (counts[key], key))
+    if counts[outfit] < 2:
+        return None
+    donors = [
+        mat for mat in mats
+        if _player_shader(mat) and _albedo_key(mat) == outfit
+    ]
+    donors.sort(key=lambda mat: (not _detail_is_plain(mat), mats.index(mat)))
+    donor = donors[0]
+    secondary = None
+    if sizes.get(outfit, 0) >= 1_000_000:
+        choices = [
+            key for key, size in sizes.items()
+            if key != outfit and "body" not in key and size >= 1_000_000
+        ]
+        if choices:
+            secondary = max(choices, key=lambda key: (sizes[key], key))
+    secondary_donor = next(
+        (
+            mat for mat in mats
+            if secondary and _player_shader(mat) and _albedo_key(mat) == secondary
+        ),
+        None,
+    )
+    metal = next(
+        (
+            mat for mat in mats
+            if _player_shader(mat) and "metal" in _albedo_key(mat)
+        ),
+        None,
+    )
+    present = {mat.materialName for mat in mats}
+    notes: list[str] = []
+    strays: list[tuple[object, str, str]] = []
+    for mat, name in zip(mats, mesh_names):
+        if name not in used_names or name in present:
+            continue
+        old = mat.materialName
+        key = _albedo_key(mat)
+        role = _material_role(name).lower()
+        keep = key == outfit or (
+            ("body" in role or role.startswith("skin")) and "body" in key
+        )
+        if not keep:
+            strays.append((mat, name, old))
+            continue
+        label = "match mesh slot"
+        if (
+            key == outfit
+            and not _detail_is_plain(mat)
+            and _detail_is_plain(donor)
+        ):
+            _copy_texture_paths(mat, donor)
+            label = "plain cloth"
+        mat.materialName = name
+        present.add(name)
+        if old != name:
+            notes.append(f"{old} -> {name} ({label})")
+    faces = face_counts or {}
+    if face_counts:
+        large = [item for item in strays if faces.get(item[1], 0) >= 4000]
+        tiny = [item for item in strays if faces.get(item[1], 0) < 4000]
+    else:
+        large = list(strays)
+        tiny = []
+    second_name = ""
+    if secondary_donor is not None and len(large) >= 2:
+        second_name = min(large, key=lambda item: faces.get(item[1], 0))[1]
+    for mat, name, old in tiny + large:
+        if metal is not None and (mat, name, old) in tiny:
+            _apply_donor(mat, metal)
+            label = "metal map"
+        elif name == second_name:
+            _apply_donor(mat, secondary_donor)
+            label = "second outfit map"
+        else:
+            _apply_donor(mat, donor)
+            label = "outfit map"
+        mat.materialName = name
+        present.add(name)
+        if old != name:
+            notes.append(f"{old} -> {name} ({label})")
+    return notes
+
+
+def drop_empty_submeshes(parsed) -> int:
+    """Skip submeshes a mod blanked out (no vertices, or no faces).
+
+    The without-wings addon leaves the wing submesh in the file with a
+    face count of 0 and no vertices. RE Mesh Editor stops on that piece,
+    the mesh is discarded, and the wings stay. A later piece that only
+    reused the blank offset keeps the vertices it already has.
+    """
+    dropped: set[int] = set()
+    removed = 0
+    for lods in _parsed_lod_lists(parsed):
+        for lod in lods:
+            for group in getattr(lod, "visconGroupList", None) or []:
+                kept = []
+                for sub in getattr(group, "subMeshList", None) or []:
+                    if _submesh_draws(sub):
+                        kept.append(sub)
+                        continue
+                    dropped.add(id(sub))
+                    removed += 1
+                group.subMeshList = kept
+    if not dropped:
+        return 0
+    for lods in _parsed_lod_lists(parsed):
+        for lod in lods:
+            for group in getattr(lod, "visconGroupList", None) or []:
+                kept = []
+                for sub in getattr(group, "subMeshList", None) or []:
+                    linked = getattr(sub, "linkedSubMesh", None)
+                    if (
+                        getattr(sub, "isReusedMesh", False)
+                        and linked is not None
+                        and id(linked) in dropped
+                    ):
+                        sub.isReusedMesh = False
+                    if _submesh_draws(sub):
+                        kept.append(sub)
+                        continue
+                    removed += 1
+                group.subMeshList = kept
+    return removed
+
+
+def _parsed_lod_lists(parsed):
+    for name in (
+        "mainMeshLODList",
+        "shadowMeshLODList",
+        "occlusionMeshLODList",
+    ):
+        lods = getattr(parsed, name, None)
+        if lods:
+            yield lods
+
+
+def _submesh_draws(sub) -> bool:
+    if getattr(sub, "isReusedMesh", False):
+        return True
+    return bool(getattr(sub, "vertexPosList", None)) and bool(
+        getattr(sub, "faceList", None)
+    )
+
+
+def _drawn_face_counts(re_mesh) -> dict[str, int]:
+    names = material_names(re_mesh)
+    counts: dict[str, int] = {}
+    for entry in _iter_subdivisions(re_mesh):
+        index = int(getattr(entry, "materialIndex", -1))
+        faces = int(getattr(entry, "faceCount", 0) or 0)
+        if faces > 3 and 0 <= index < len(names):
+            name = names[index]
+            counts[name] = counts.get(name, 0) + faces
+    return counts
+
+
 def used_material_names(re_mesh) -> set[str]:
     """Material names on submeshes that actually have faces.
 
     Empty slots in this mesh are a single triangle (face count 3). Those
     are not a piece of the outfit.
     """
-    names = material_names(re_mesh)
-    used: set[str] = set()
-    for entry in _iter_subdivisions(re_mesh):
-        index = int(getattr(entry, "materialIndex", -1))
-        faces = int(getattr(entry, "faceCount", 0) or 0)
-        if faces > 3 and 0 <= index < len(names):
-            used.add(names[index])
-    return used
+    return set(_drawn_face_counts(re_mesh))
+
+
+def material_face_counts(re_mesh) -> dict[str, int]:
+    """Face counts for materials that draw. Empty slots are omitted."""
+    return _drawn_face_counts(re_mesh)
 
 
 def _material_role(name: str) -> str:
@@ -267,6 +668,18 @@ def _is_head_slot(name: str) -> bool:
     return any(marker in role for marker in _HEAD_SLOT_MARKERS)
 
 
+def _is_env_shader(mat) -> bool:
+    """True for an environment material, such as a lamp.
+
+    That shader is not a clothing material. Binding it onto a skinned
+    submesh makes the whole mesh draw nothing. The head is a different
+    file, so it still draws.
+    """
+    path = (getattr(mat, "mmtrPath", "") or "").replace("\\", "/").lower()
+    base = path.rsplit("/", 1)[-1]
+    return base.startswith("env_")
+
+
 def _albedo_key(mat) -> str:
     for tex in getattr(mat, "textureList", []) or []:
         path = (getattr(tex, "texturePath", "") or "").replace("\\", "/")
@@ -274,6 +687,105 @@ def _albedo_key(mat) -> str:
         if "Base" in kind or "albm" in path.lower():
             return path.rsplit("/", 1)[-1].lower()
     return ""
+
+
+def _claim_classic_index_for_missing_names(
+    mdf, mesh_names: list[str], used_names
+) -> list[str]:
+    """Give a drawn slot the material classic already paints at that index.
+
+    The skirt mesh is named ``pl2020_Skirt_Mat`` and the material at that
+    index is a strap entry with the stocking map. The name is not in the
+    file, so ray tracing never finds it and a later pass hangs the suit
+    map on the skirt. The strap name is not on the mesh, so the textures
+    stay and the name becomes the skirt. A name the mesh already has
+    stays on its own textures.
+    """
+    if not used_names:
+        return []
+    mats = list(getattr(mdf, "materialList", []) or [])
+    if len(mats) != len(mesh_names):
+        return []
+    mesh_set = set(mesh_names)
+    present = {mat.materialName for mat in mats}
+    copies: dict[str, int] = {}
+    for mat in mats:
+        copies[mat.materialName] = copies.get(mat.materialName, 0) + 1
+    notes: list[str] = []
+    for index, name in enumerate(mesh_names):
+        if name in present or name not in used_names:
+            continue
+        mat = mats[index]
+        # One leftover still goes through the role match. A repeated name
+        # is classic index stacking, and this slot is the copy that draws.
+        if mat.materialName in mesh_set or copies.get(mat.materialName, 0) < 2:
+            continue
+        old = mat.materialName
+        mat.materialName = name
+        present.add(name)
+        notes.append(f"{old} -> {name} (mesh slot index)")
+    return notes
+
+
+def _suit_or_skin(name: str) -> str:
+    """The choker uses the suit map. The neck strip uses skin."""
+    low = name.lower()
+    if "glove" in low or "bottom" in low:
+        return "suit"
+    if "body" in low or "skin" in low:
+        return "skin"
+    return ""
+
+
+def _assign_neck_bands(mdf, mesh_names: list[str], neck_bands) -> list[str]:
+    """Name the clothing entry the neck piece already uses in classic.
+
+    Classic paints ``Eyes_Out`` from the suit material at another slot, so
+    the file never contains that name. Ray tracing looks the name up and
+    the band draws nothing. The suit entry keeps its textures. The neck
+    strip under the tearline name keeps the face skin, because its UVs
+    are the face.
+    """
+    if not neck_bands:
+        return []
+    mesh_set = set(mesh_names)
+    present = {mat.materialName for mat in mdf.materialList}
+    donors = [
+        mat for mat in mdf.materialList
+        if mat.materialName not in mesh_set and not _is_env_shader(mat)
+    ]
+    face = next(
+        (
+            mat for mat in mdf.materialList
+            if mat.materialName in mesh_set
+            and mat.materialName.lower().endswith("face_mat")
+        ),
+        None,
+    )
+    notes: list[str] = []
+    for name in mesh_names:
+        if name not in neck_bands or name in present:
+            continue
+        kind = _neck_piece_kind(name)
+        pick = None
+        if kind == "eyes_out":
+            suits = [mat for mat in donors if _suit_or_skin(mat.materialName) == "suit"]
+            if len(suits) == 1:
+                pick = suits[0]
+        elif kind == "tear" and face is not None:
+            skins = [mat for mat in donors if _suit_or_skin(mat.materialName) == "skin"]
+            if len(skins) == 1:
+                pick = skins[0]
+                _copy_clothing_shader(pick, face)
+                _keep_record_on_albedo_uv(pick)
+        if pick is None:
+            continue
+        old = pick.materialName
+        pick.materialName = name
+        donors.remove(pick)
+        present.add(name)
+        notes.append(f"{old} -> {name} (neck piece)")
+    return notes
 
 
 def _bind_unmatched_mesh_names(mdf, mesh_names: list[str], used_names) -> list[str]:
@@ -284,8 +796,11 @@ def _bind_unmatched_mesh_names(mdf, mesh_names: list[str], used_names) -> list[s
     every slot on that mesh. Rename a material the mesh does not look up.
     A slot named ``pl1000_Boots_Mat`` takes ``pl2020_Boots_Mat`` (same role).
     One leftover clothing slot takes the one clothing material whose
-    texture is not already on a mesh name. A face, eye, hair, or tear
-    slot does not: that clothing shader unloads the face file.
+    texture is not already on a mesh name. When the only unique texture
+    belongs to a lamp, the clothing entry that shares a texture already on
+    the mesh takes the slot instead. Env_Emissive on a skinned submesh
+    makes the whole mesh draw nothing. A face, eye, hair, or tear slot
+    does not take a clothing donor either.
     """
     mesh_set = set(mesh_names)
     present = {mat.materialName for mat in mdf.materialList}
@@ -300,7 +815,7 @@ def _bind_unmatched_mesh_names(mdf, mesh_names: list[str], used_names) -> list[s
 
     donors_by_role: dict[str, list] = {}
     for mat in mdf.materialList:
-        if mat.materialName in mesh_set:
+        if mat.materialName in mesh_set or _is_env_shader(mat):
             continue
         donors_by_role.setdefault(_material_role(mat.materialName), []).append(mat)
 
@@ -322,20 +837,313 @@ def _bind_unmatched_mesh_names(mdf, mesh_names: list[str], used_names) -> list[s
     bound = {mat.materialName for mat in mdf.materialList} & mesh_set
     shown = {_albedo_key(mat) for mat in mdf.materialList if mat.materialName in bound}
     shown.discard("")
-    orphans = []
+    clothing_orphans = []
+    env_orphans = []
+    shared_clothing = []
     for mat in mdf.materialList:
         if mat.materialName in mesh_set:
             continue
         key = _albedo_key(mat)
+        if _is_env_shader(mat):
+            if key and key not in shown:
+                env_orphans.append(mat)
+            continue
         if key and key not in shown:
-            orphans.append(mat)
-    if len(orphans) != 1 or _is_head_slot(still[0]):
+            clothing_orphans.append(mat)
+        elif key and key in shown:
+            shared_clothing.append(mat)
+    if len(clothing_orphans) == 1 and not _is_head_slot(still[0]):
+        donor = clothing_orphans[0]
+    elif (
+        not clothing_orphans
+        and len(env_orphans) == 1
+        and len(shared_clothing) == 1
+        and not _is_head_slot(still[0])
+    ):
+        donor = shared_clothing[0]
+    else:
         return notes
-    donor = orphans[0]
     old = donor.materialName
     donor.materialName = still[0]
     notes.append(f"{old} -> {still[0]} (only unbound clothing material)")
     return notes
+
+
+def _cloned_entry(item):
+    twin = copy.copy(item)
+    value = getattr(twin, "propValue", None)
+    if isinstance(value, list):
+        twin.propValue = list(value)
+    return twin
+
+
+def _stream(re_mesh, typing: int):
+    header = getattr(re_mesh, "meshBufferHeader", None)
+    if header is None:
+        return None
+    return next(
+        (
+            entry for entry in (getattr(header, "vertexElementList", None) or [])
+            if int(getattr(entry, "typing", -1)) == typing
+        ),
+        None,
+    )
+
+
+# Rain reads the second UV, and it needs that UV to vary across a triangle.
+# One shared texel has no gradient, so the seam never shows the rain. The
+# cheek band is where this face's wetmask is actually painted.
+_NECK_WET_Y = 1.50
+_CHEEK_Y = 1.56
+
+
+def _yaw(x: float, z: float) -> float:
+    return math.atan2(z, x)
+
+
+def _yaw_delta(a: float, b: float) -> float:
+    turn = abs(a - b) % math.tau
+    return min(turn, math.tau - turn)
+
+
+def _keep_record_on_albedo_uv(mat) -> bool:
+    for prop in getattr(mat, "propertyList", None) or []:
+        if getattr(prop, "propName", "") != "Rec_RTTUseSecondaryUV":
+            continue
+        if list(getattr(prop, "propValue", []) or []) == [0.0]:
+            return False
+        prop.propValue = [0.0]
+        return True
+    return False
+
+
+def pin_neck_wetmask_uvs(re_mesh) -> int:
+    """Give a neck-height tearline the cheek wetmask UVs.
+
+    The strip's own second UV misses the painted mask, and one shared texel
+    gives the rain no gradient, so the seam stays dry outside. A tearline
+    up at the eye is the real tear and is left alone. The face shell is
+    not rewritten.
+    """
+    pos = _stream(re_mesh, 0)
+    uv1 = _stream(re_mesh, 3)
+    if pos is None or uv1 is None:
+        return 0
+    header = re_mesh.meshBufferHeader
+    buf = bytearray(bytes(getattr(header, "vertexBuffer", b"") or b""))
+    names = material_names(re_mesh)
+    base = int(pos.posStartOffset)
+    stride = int(pos.stride)
+
+    def place(vertex: int) -> tuple[float, float, float]:
+        return struct.unpack_from("<3f", buf, base + vertex * stride)
+
+    cheeks: list[tuple[float, float, int]] = []
+    fallback: list[tuple[float, int]] = []
+    targets: list[int] = []
+    for info, start, end in _primary_spans(re_mesh):
+        index = int(info.materialIndex)
+        if index < 0 or index >= len(names):
+            continue
+        low = names[index].lower()
+        if low.endswith("face_mat"):
+            for vertex in range(start, end):
+                x, height, z = place(vertex)
+                yaw = _yaw(x, z)
+                if height >= _CHEEK_Y:
+                    cheeks.append(((x * x + z * z) ** 0.5, yaw, vertex))
+                elif height >= _NECK_WET_Y:
+                    fallback.append((yaw, vertex))
+        elif low.endswith("tearline_mat"):
+            ys = _vertex_heights(re_mesh, start, end)
+            if ys and is_neck_band(min(ys), max(ys), len(ys)):
+                targets.extend(range(start, end))
+    # The outer edge of the cheek is where the wetmask falls off. The
+    # inner skin is the part the rain actually paints.
+    inner: list[tuple[float, int]] = []
+    if cheeks:
+        radii = sorted(item[0] for item in cheeks)
+        limit = radii[len(radii) // 2] * 0.85
+        inner = [(yaw, vertex) for radius, yaw, vertex in cheeks if radius <= limit]
+    sources = inner or [(yaw, vertex) for _radius, yaw, vertex in cheeks] or fallback
+    if not targets or not sources:
+        return 0
+    uv_base = int(uv1.posStartOffset)
+    uv_stride = int(uv1.stride)
+    for vertex in targets:
+        x, _height, z = place(vertex)
+        yaw = _yaw(x, z)
+        _turn, source = min(sources, key=lambda item: _yaw_delta(item[0], yaw))
+        src_at = uv_base + source * uv_stride
+        dst_at = uv_base + vertex * uv_stride
+        buf[dst_at:dst_at + 4] = buf[src_at:src_at + 4]
+    header.vertexBuffer = buf
+    return len(targets)
+
+
+# Blender rebuilds normals and tangents on export. Hair lights along the
+# authored tangent; the rebuilt one turns the strand into a white card.
+# A tenth of a millimeter is float noise. Anything past that is a different
+# vertex, and the authored tangent would land on the wrong point.
+_SHADING_DRIFT = 0.0001
+_AUTHORED_STREAMS = (1,)
+
+
+def _stream_vertex_count(re_mesh, stream) -> int | None:
+    header = getattr(re_mesh, "meshBufferHeader", None)
+    if header is None or stream is None:
+        return None
+    stride = int(stream.stride)
+    start = int(stream.posStartOffset)
+    if stride <= 0 or start < 0:
+        return None
+    buf = bytes(getattr(header, "vertexBuffer", b"") or b"")
+    later = [
+        int(entry.posStartOffset)
+        for entry in (getattr(header, "vertexElementList", None) or [])
+        if int(entry.posStartOffset) > start
+    ]
+    end = min(later) if later else len(buf)
+    if end < start or (end - start) % stride:
+        return None
+    return (end - start) // stride
+
+
+def _positions_line_up(src_buf: bytes, dst_buf: bytes, src_pos, dst_pos, count: int) -> bool:
+    if int(src_pos.stride) != 12 or int(dst_pos.stride) != 12:
+        return False
+    src_at = int(src_pos.posStartOffset)
+    dst_at = int(dst_pos.posStartOffset)
+    for vertex in range(count):
+        src = struct.unpack_from("<3f", src_buf, src_at + vertex * 12)
+        dst = struct.unpack_from("<3f", dst_buf, dst_at + vertex * 12)
+        if max(abs(src[axis] - dst[axis]) for axis in range(3)) > _SHADING_DRIFT:
+            return False
+    return True
+
+
+def restore_authored_shading(src_mesh, dst_mesh) -> int:
+    """Copy normals and tangents back onto an export that kept vertex order.
+
+    UVs and bone weights stay as exported. Returns how many streams were copied.
+    """
+    src_pos = _stream(src_mesh, 0)
+    dst_pos = _stream(dst_mesh, 0)
+    if src_pos is None or dst_pos is None:
+        return 0
+    count = _stream_vertex_count(src_mesh, src_pos)
+    if not count or count != _stream_vertex_count(dst_mesh, dst_pos):
+        return 0
+    src_buf = bytes(src_mesh.meshBufferHeader.vertexBuffer)
+    dst_header = dst_mesh.meshBufferHeader
+    dst_buf = bytearray(bytes(getattr(dst_header, "vertexBuffer", b"") or b""))
+    if not _positions_line_up(src_buf, dst_buf, src_pos, dst_pos, count):
+        return 0
+    copied = 0
+    for typing in _AUTHORED_STREAMS:
+        src_el = _stream(src_mesh, typing)
+        dst_el = _stream(dst_mesh, typing)
+        if src_el is None or dst_el is None:
+            continue
+        stride = int(src_el.stride)
+        if stride <= 0 or stride != int(dst_el.stride):
+            continue
+        size = count * stride
+        src_at = int(src_el.posStartOffset)
+        dst_at = int(dst_el.posStartOffset)
+        if src_at + size > len(src_buf) or dst_at + size > len(dst_buf):
+            continue
+        chunk = src_buf[src_at:src_at + size]
+        if bytes(dst_buf[dst_at:dst_at + size]) == chunk:
+            continue
+        dst_buf[dst_at:dst_at + size] = chunk
+        copied += 1
+    if copied:
+        dst_header.vertexBuffer = dst_buf
+    return copied
+
+
+def apply_authored_shading(src: str, dst: str, file_re_mesh) -> str | None:
+    """Put the source strand tangents back on the exported mesh."""
+    source = file_re_mesh.readREMesh(src)
+    dest = file_re_mesh.readREMesh(dst)
+    copied = restore_authored_shading(source, dest)
+    if not copied:
+        return None
+    file_re_mesh.writeREMesh(dest, dst)
+    return f"authored shading restored on {copied} stream(s)"
+
+
+def apply_neck_wetmask_uvs(path: str, file_re_mesh) -> str | None:
+    """Rewrite the exported mesh so the neck seam samples a wet texel."""
+    loaded = file_re_mesh.readREMesh(path)
+    count = pin_neck_wetmask_uvs(loaded)
+    if not count:
+        return None
+    file_re_mesh.writeREMesh(loaded, path)
+    return f"neck wetmask pinned on {count} vert(s)"
+
+
+def _copy_clothing_shader(dest, src) -> None:
+    """Reuse a clothing material's shader. The lamp slot stays one entry."""
+    dest.mmtrPath = (
+        getattr(src, "mmtrPath", "") or "MasterMaterial/Master/Record_Player.mmtr"
+    )
+    if hasattr(src, "shaderType"):
+        dest.shaderType = src.shaderType
+    elif hasattr(dest, "shaderType"):
+        dest.shaderType = 0
+    src_flags = getattr(src, "flags", None)
+    dest_flags = getattr(dest, "flags", None)
+    if src_flags is not None and dest_flags is not None:
+        dest_flags.asInt32 = src_flags.asInt32
+    props = getattr(src, "propertyList", None)
+    if props is not None:
+        dest.propertyList = [_cloned_entry(item) for item in props]
+    textures = getattr(src, "textureList", None)
+    if textures is not None:
+        dest.textureList = [_cloned_entry(item) for item in textures]
+
+
+def _cover_unnamed_placeholder(mdf, mesh_names: list[str]) -> list[str]:
+    """Name the leftover lamp after the one mesh name the file does not have.
+
+    The disco body still lists Body, and that slot is one triangle. The
+    prefab looks the name up. The only leftover is a lamp, so the name is
+    missing and Env_Emissive stays in the body file. A missing name leaves
+    the body unbound. Env_Emissive on that triangle makes the whole mesh
+    draw nothing. The lamp takes the name and a clothing shader already on
+    the mesh. The material count does not change.
+    """
+    mesh_set = set(mesh_names)
+    present = {mat.materialName for mat in mdf.materialList}
+    missing: list[str] = []
+    for name in mesh_names:
+        if name in present or name in missing:
+            continue
+        missing.append(name)
+    if len(missing) != 1 or _is_head_slot(missing[0]):
+        return []
+    env = [
+        mat for mat in mdf.materialList
+        if mat.materialName not in mesh_set and _is_env_shader(mat)
+    ]
+    if len(env) != 1:
+        return []
+    sibling = next(
+        (
+            mat for mat in mdf.materialList
+            if mat.materialName in mesh_set and not _is_env_shader(mat)
+        ),
+        None,
+    )
+    if sibling is None:
+        return []
+    donor = env[0]
+    old = donor.materialName
+    _copy_clothing_shader(donor, sibling)
+    donor.materialName = missing[0]
+    return [f"{old} -> {missing[0]} (placeholder uses the clothing shader)"]
 
 
 # Every subset of unused names is scored. Past this, fall through to the
@@ -517,6 +1325,8 @@ def align_mdf_names_to_mesh(
     mesh_names: list[str],
     used_names: set[str] | None = None,
     albedo_rank=None,
+    neck_bands: set[str] | None = None,
+    face_counts: dict[str, int] | None = None,
 ) -> list[str]:
     """Rename MDF slots to the mesh names at the same index.
 
@@ -525,7 +1335,10 @@ def align_mdf_names_to_mesh(
     mesh does not use; adding materials checkerboards the whole mesh, so
     this never grows the list. If the two lists share names that already
     disagree about which slot they are on, the MDF name is the one the mesh
-    looks up and this does not rename. A mesh slot that still has no
+    looks up and this does not rename. A shared name that only labels an
+    empty slot is not the outfit: a drawn slot keeps the repeated cloth
+    map, and a stray cover or lamp map takes that cloth map. A body slot
+    that already has the body map keeps it. A mesh slot that still has no
     material takes the name of an unused material.
     """
     if not mesh_names:
@@ -558,14 +1371,34 @@ def align_mdf_names_to_mesh(
             mat.materialName = name
             notes.append(f"{old} -> {name} (match mesh slot)")
         return notes
+    if (
+        not duplicated
+        and len(mats) == len(mesh_names)
+        and _shared_names_only_label_empty_slots(
+            mdf_names, list(mesh_names), used_names,
+        )
+    ):
+        dressed = _give_drawn_slots_the_outfit(
+            mdf, list(mesh_names), used_names, face_counts, albedo_rank,
+        )
+        if dressed is not None:
+            return dressed
     if not duplicated:
         aligned = _index_rename_after_dropping_extras(mdf, list(mesh_names))
         if aligned is not None:
             return aligned
-    notes = _collapse_duplicate_material_names(
+    notes = _assign_neck_bands(mdf, list(mesh_names), neck_bands or ())
+    reordered = _reorder_same_names(mdf, list(mesh_names))
+    if reordered:
+        notes.extend(reordered)
+    notes.extend(_claim_classic_index_for_missing_names(
+        mdf, list(mesh_names), used_names,
+    ))
+    notes.extend(_collapse_duplicate_material_names(
         mdf, list(mesh_names), used_names, albedo_rank,
-    )
+    ))
     notes.extend(_bind_unmatched_mesh_names(mdf, list(mesh_names), used_names))
+    notes.extend(_cover_unnamed_placeholder(mdf, list(mesh_names)))
     notes.extend(_drop_materials_the_mesh_does_not_name(mdf, list(mesh_names)))
     return notes
 

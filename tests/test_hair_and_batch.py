@@ -133,6 +133,37 @@ def test_exclusive_hat_redirect_wins_on_noir_over_hide(tmp_path: Path):
     assert any("mats/chain pl1071" in op for op in report.pfb_ops)
 
 
+def test_isolated_hat_uses_its_own_chain_instead_of_the_military_hat(tmp_path: Path):
+    """Zani's hair shipped a chain. Leaving pl1071.chain draws the military hat."""
+    from re2_outfit_converter.hair_prefabs import ensure_isolated_hair_redirect
+
+    staging = tmp_path
+    player = staging / MESH_ROOTS[0]
+    priv = player / "pl1897"
+    priv.mkdir(parents=True)
+    (priv / "pl1897.mesh.1").write_bytes(b"mesh")
+    (priv / "pl1897.mdf2.10").write_bytes(b"mdf")
+    (player / "pl1897.chain.21").write_bytes(b"chain")
+    (staging / PARTS_DIR).mkdir(parents=True)
+    rename_map = {
+        "sectionroot/character/player/pl1000/pl1071/pl1071.mesh":
+        "sectionroot/character/player/pl1000/pl1897/pl1897.mesh",
+        "sectionroot/character/player/pl1000/pl1071.chain":
+        "sectionroot/character/player/pl1000/pl1897.chain",
+    }
+    report = ConversionReport()
+    ensure_isolated_hair_redirect(
+        staging, AnalysisResult(root=staging),
+        CLAIRE_OUTFIT_BY_KEY["noir"], "pl1897", rename_map, report,
+    )
+    data = next((staging / PARTS_DIR).glob("pl1000_hair_*.pfb*")).read_bytes()
+    u16 = lambda s: b"".join(bytes([ord(c), 0]) for c in s)
+    assert u16("pl1897/pl1897.mesh") in data
+    assert u16("pl1897.chain") in data
+    assert u16("pl1071.chain") not in data
+    assert "sectionroot/character/player/pl1000/pl1071.chain" in rename_map
+
+
 def test_shared_hair_redirect_ignores_other_exclusive_rename(tmp_path: Path):
     """Hat isolation in the same map must not retarget shared-hair materials."""
     staging = tmp_path
@@ -318,6 +349,25 @@ def test_exclusive_mesh_hide_from_custom_hair_mismatched_stem(tmp_path: Path):
     assert (dest / "pl1678_hair_alba.tex.10").is_file()
     assert any("from isolated pl1605" in op or "from custom pl1605" in op
                for op in report.rename_ops)
+
+
+def test_exclusive_hide_copies_the_hair_chain_onto_noir_and_military(tmp_path: Path):
+    """Fallen Angel's chain is pl1605.chain. Noir and Military load their own."""
+    for slot, hair_id in (("noir", "pl1075"), ("military", "pl1071")):
+        staging = tmp_path / slot
+        player = staging / MESH_ROOTS[0]
+        hair = player / "pl1605"
+        hair.mkdir(parents=True)
+        (hair / "pl1678.mesh.1808312334").write_bytes(b"mesh")
+        (hair / "pl1678.mdf2.10").write_bytes(b"mdf")
+        (player / "pl1605.chain.21").write_bytes(b"CLOTH")
+        (player / "pl1605.chain.21_b").write_bytes(b"BACKUP")
+        report = ConversionReport()
+        ensure_exclusive_part_mesh_hide(
+            staging, CLAIRE_OUTFIT_BY_KEY[slot], "pl1605", report)
+        assert (player / f"{hair_id}.chain.21").read_bytes() == b"CLOTH"
+        assert not (player / f"{hair_id}.chain.21_b").exists()
+        assert (player / "pl1605.chain.21").read_bytes() == b"CLOTH"
 
 
 def test_exclusive_mesh_hide_does_not_copy_a_face_onto_the_hair_slot(tmp_path: Path):

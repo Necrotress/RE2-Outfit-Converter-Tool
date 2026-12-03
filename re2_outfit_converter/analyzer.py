@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from .character import CLAIRE_PROFILE, LEON_PROFILE, CharacterProfile
+from .paths import assets_dir
 from .outfits import (
     CLAIRE_OUTFIT_BY_BODY_ID,
     CLAIRE_OUTFIT_BY_MSG_STEM,
@@ -258,7 +259,7 @@ def find_mod_roots(folder: Path) -> list[Path]:
         if (root / "natives").is_dir():
             with_ini.append(root)
     if with_ini:
-        return _dedupe_mod_roots(with_ini)
+        return _unique_roots(with_ini)
 
     natives_roots: list[Path] = []
     if (folder / "natives").is_dir():
@@ -267,6 +268,18 @@ def find_mod_roots(folder: Path) -> list[Path]:
         if natives.is_dir():
             natives_roots.append(natives.parent)
     return _dedupe_mod_roots(natives_roots)
+
+
+def _unique_roots(roots: list[Path]) -> list[Path]:
+    """One entry per folder. A nested package with its own modinfo stays."""
+    uniq: list[Path] = []
+    seen: set[str] = set()
+    for root in roots:
+        key = str(root.resolve()).lower()
+        if key not in seen:
+            seen.add(key)
+            uniq.append(root)
+    return sorted(uniq, key=lambda p: str(p).lower())
 
 
 def _dedupe_mod_roots(roots: list[Path]) -> list[Path]:
@@ -322,11 +335,18 @@ def game_label_for(analyses) -> str:
 
 
 def game_build_for(analyses) -> str:
-    """Menu default. Ray tracing only when every pack is ray tracing."""
+    """Detected build. Ray tracing only when every pack is ray tracing."""
     builds = {analysis.game_build for analysis in analyses}
     if builds == {"Ray tracing"}:
         return "Ray tracing"
     return "Classic"
+
+
+def opposite_game_build(detected: str) -> str:
+    """The other game build. Anything that is not ray tracing converts to it."""
+    if detected == "Ray tracing":
+        return "Classic"
+    return "Ray tracing"
 
 
 def game_build_direction(detected: str, chosen: str) -> str:
@@ -336,6 +356,91 @@ def game_build_direction(detected: str, chosen: str) -> str:
     if chosen == "Classic" and detected not in ("Classic", "-"):
         return "Ray tracing to Classic"
     return "No build change"
+
+
+def _is_vanilla_body_prefab(root: Path, relpath: str) -> bool:
+    """True when this body prefab is the bundled retail file, byte for byte."""
+    try:
+        data = (root / relpath).read_bytes()
+    except OSError:
+        return False
+    asset = assets_dir() / "body_prefab" / Path(relpath).name
+    try:
+        return asset.is_file() and asset.read_bytes() == data
+    except OSError:
+        return False
+
+
+def _drop_vanilla_prefab_outfits(
+    root: Path | None,
+    pfbs: list[PfbSlot],
+    seen: dict[str, Outfit],
+    by_slot: dict[str, Outfit],
+    body_mesh_ids: set[str],
+) -> None:
+    """Forget an outfit whose only body prefab is an unmodified retail copy.
+
+    The mesh folder is the outfit in that case. A prefab that was edited,
+    or one whose own body mesh is in the mod, still counts.
+    """
+    if root is None or not body_mesh_ids:
+        return
+    bodies: dict[str, list[PfbSlot]] = {}
+    for prefab in pfbs:
+        if prefab.part != "body":
+            continue
+        outfit = by_slot.get(prefab.slot)
+        if outfit is None:
+            continue
+        bodies.setdefault(outfit.key, []).append(prefab)
+    for key, group in bodies.items():
+        outfit = by_slot.get(group[0].slot)
+        if outfit is None or outfit.body_id.lower() in body_mesh_ids:
+            continue
+        if not any(mid != outfit.body_id.lower() for mid in body_mesh_ids):
+            continue
+        if not all(_is_vanilla_body_prefab(root, prefab.relpath) for prefab in group):
+            continue
+        seen.pop(key, None)
+
+
+def remove_dropped_vanilla_prefabs(
+    staging: Path,
+    kept_slots: set[str],
+    report,
+) -> None:
+    """Delete retail body prefabs that are not the outfit being converted.
+
+    The face prefab shipped next to that copy is removed too. Zani's
+    Classic Tank face file points at a mesh the mod does not have, and
+    leaving it in the zip hides that slot's face.
+    """
+    natives = staging / "natives"
+    if not natives.is_dir():
+        return
+    groups: dict[str, list[Path]] = {}
+    for path in natives.rglob("*.pfb.*"):
+        if not path.is_file():
+            continue
+        match = CLAIRE_PFB_RE.search(path.name) or LEON_PFB_RE.search(path.name)
+        if match is None:
+            continue
+        slot = match.group("slot")
+        if slot in kept_slots:
+            continue
+        groups.setdefault(slot, []).append(path)
+    for slot, paths in groups.items():
+        bodies = [path for path in paths if "_body_" in path.name.lower()]
+        if not bodies:
+            continue
+        if not all(
+            _is_vanilla_body_prefab(path.parent, path.name) for path in bodies
+        ):
+            continue
+        for path in paths:
+            rel = path.relative_to(staging).as_posix()
+            path.unlink(missing_ok=True)
+            report.removed_ops.append(rel)
 
 
 def analyze(folder: Path) -> AnalysisResult:
@@ -450,11 +555,24 @@ def analyze(folder: Path) -> AnalysisResult:
             if outfit:
                 leon_seen.setdefault(outfit.key, outfit)
 
+    # A copied vanilla body prefab is not the outfit. Zani ships the
+    # unmodified Classic Tank prefab while the mesh lives in pl1006, so
+    # the prefab was hiding Military and the convert left the body there.
+    _drop_vanilla_prefab_outfits(
+        root, claire_pfbs, claire_seen, CLAIRE_OUTFIT_BY_SLOT,
+        claire_body_mesh_ids,
+    )
+    _drop_vanilla_prefab_outfits(
+        root, leon_pfbs, leon_seen, LEON_OUTFIT_BY_SLOT,
+        leon_body_mesh_ids,
+    )
+
     # Body-folder outfit detection (same Nurse-style guard as Claire).
     claire_pfb_keys = {
         CLAIRE_OUTFIT_BY_SLOT[p.slot].key
         for p in claire_pfbs
         if p.slot in CLAIRE_OUTFIT_BY_SLOT
+        and CLAIRE_OUTFIT_BY_SLOT[p.slot].key in claire_seen
     }
     for mesh_id in claire_body_ids:
         outfit = CLAIRE_OUTFIT_BY_BODY_ID[mesh_id]
@@ -466,6 +584,7 @@ def analyze(folder: Path) -> AnalysisResult:
         LEON_OUTFIT_BY_SLOT[p.slot].key
         for p in leon_pfbs
         if p.slot in LEON_OUTFIT_BY_SLOT
+        and LEON_OUTFIT_BY_SLOT[p.slot].key in leon_seen
     }
     for mesh_id in leon_body_ids:
         outfit = LEON_OUTFIT_BY_BODY_ID[mesh_id]

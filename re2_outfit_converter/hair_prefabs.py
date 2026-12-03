@@ -774,12 +774,21 @@ def ensure_isolated_hair_redirect(
             priv_has_mdf = True
             break
     if excl and priv_has_mdf:
+        local_chain = resolve_hair_chain_id(
+            staging, hair_priv, mesh_stem, profile=profile)
+        # The pak chain is the vanilla hat. A chain that moved with this
+        # hair is the one the mesh was authored for, so the hat stays off.
+        chain_id = local_chain or excl
+        if chain_id == excl:
+            chain_note = f"mats/chain {excl}"
+        else:
+            chain_note = f"mats {excl}, chain {chain_id}"
         if not write_hair_redirect_slots(
                 staging, analysis, target, report,
                 f"loads isolated {hair_priv} mesh+mdf "
-                f"(mats/chain {excl}){stem_note}",
+                f"({chain_note}){stem_note}",
                 slots=target_slots, hair_id=excl,
-                mesh_id=hair_priv, mdf_id=hair_priv,
+                mesh_id=hair_priv, mdf_id=hair_priv, chain_id=chain_id,
                 mesh_stem=mesh_stem, mdf_stem=mdf_stem, overwrite=True):
             report.warnings.append(
                 f"Isolated exclusive hair to {hair_priv} but the redirect "
@@ -788,11 +797,15 @@ def ensure_isolated_hair_redirect(
         return
 
     if excl and not priv_has_mdf:
+        local_chain = resolve_hair_chain_id(
+            staging, hair_priv, mesh_stem, profile=profile)
+        chain_id = local_chain or excl
         if not write_hair_redirect_slots(
                 staging, analysis, target, report,
                 f"loads isolated {hair_priv} mesh + vanilla {excl}.mdf2"
                 f"{stem_note}",
                 slots=target_slots, hair_id=excl, mesh_id=hair_priv,
+                chain_id=chain_id,
                 mesh_stem=mesh_stem, overwrite=True):
             report.warnings.append(
                 f"Isolated exclusive hair to {hair_priv} but the redirect "
@@ -801,12 +814,10 @@ def ensure_isolated_hair_redirect(
         return
 
     if priv_has_mdf:
-        # Texture-only hair (Girl in Red): the folder has an mdf and albedo
-        # but no mesh. Pointing the prefab at that missing mesh hides the
-        # hair or freezes the outfit change. Keep the pak mesh and chain,
-        # and let the private mdf supply the albedo.
         if not _hair_folder_has_mesh(staging, hair_priv, profile):
-            pak_hair = target.hair_id
+            # No mesh of its own. The default hair is the ponytail, including
+            # on Noir and Military, where the costume hair id is the hat.
+            pak_hair = profile.default_hair_id
             align_hair_mdf_materials(
                 staging, hair_priv, mdf_stem, pak_hair,
                 profile=profile, report=report,

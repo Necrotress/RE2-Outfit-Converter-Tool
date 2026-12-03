@@ -42,7 +42,12 @@ from contextlib import nullcontext
 from pathlib import Path
 from typing import Sequence
 
-from .analyzer import GAME_BUILDS, AnalysisResult, analyze
+from .analyzer import (
+    GAME_BUILDS,
+    AnalysisResult,
+    analyze,
+    remove_dropped_vanilla_prefabs,
+)
 from .batch import passthrough_folder
 from .contentsholder import sync_dlc_contentsholder
 from .convert_log import (
@@ -120,10 +125,12 @@ from .cancel import raise_if_cancelled
 from .reports import (
     BatchItem,
     BatchReport,
+    ConversionCancelled,
     ConversionError,
     ConversionReport,
     NothingToConvertError,
 )
+from .platform.cloth_cutout import enable_cloth_cutouts
 from .platform.converter import (
     bundle_costume_hint,
     park_addon_textures,
@@ -511,6 +518,12 @@ def convert_with_ops(
 
                 if converts:
                     notify("Renaming PFB outfit slots...")
+                    kept_slots: set[str] = set()
+                    for op in converts:
+                        assert op.target is not None
+                        kept_slots.update(op.source.all_slots)
+                        kept_slots.update(op.target.all_slots)
+                    remove_dropped_vanilla_prefabs(staging, kept_slots, report)
                     for op in converts:
                         assert op.target is not None
                         pfbs = [
@@ -721,9 +734,11 @@ def convert_with_ops(
                 from .hair_prefabs import publish_rt_hair_hide
                 from .platform.body_prefab import (
                     publish_rt_body_prefabs,
+                    publish_rt_part_prefabs,
                     publish_rt_slot_body_prefab,
                 )
                 from .platform.costume_slots import mount_claire_costume_parts
+                from .platform.relocated_paths import rewrite_relocated_paths
 
                 notify("Publishing ray-tracing costume files...")
                 mount_claire_costume_parts(
@@ -731,6 +746,7 @@ def convert_with_ops(
                     face_slot=_claire_destination_face_slot(converts),
                 )
                 publish_rt_body_prefabs(staging, report)
+                publish_rt_part_prefabs(staging, report)
                 for op in converts:
                     if op.target is None:
                         continue
@@ -739,6 +755,7 @@ def convert_with_ops(
                             staging, report, op.source, op.target.body_id, slot,
                         )
                         publish_rt_hair_hide(staging, report, op.target, slot)
+                report.warnings.extend(rewrite_relocated_paths(staging))
         face_targets = [
             op.target for op in converts
             if op.target is not None
@@ -821,6 +838,31 @@ def convert_with_ops(
             except PlatformError as exc:
                 raise ConversionError(str(exc)) from exc
             _merge_platform(report, plat)
+
+        if profile.key == "claire" and converts:
+            from .platform.body_prefab import (
+                point_body_prefab_at_shipped_mesh,
+                publish_rt_slot_body_prefab,
+            )
+
+            platform = "stm" if (need_upgrade or stay_rt) else "x64"
+            with use_natives_platform(platform):
+                for op in converts:
+                    if op.target is None or op.target.character != "claire":
+                        continue
+                    for slot in op.target.all_slots:
+                        if platform == "stm":
+                            # A mesh-only mod has no body prefab. The pak
+                            # file for this slot names the slot's materials,
+                            # and the converted mesh still uses the source
+                            # names, so the body never draws.
+                            publish_rt_slot_body_prefab(
+                                staging, report, op.source,
+                                op.target.body_id, slot,
+                            )
+                        point_body_prefab_at_shipped_mesh(
+                            staging, report, op.target.body_id, slot,
+                        )
 
         marker = resolve_tag_marker(package_target, tag_marker)
         do_zip, do_desc, do_name = resolve_convert_tag_flags(
@@ -1040,9 +1082,13 @@ def convert_batch(
                     item_report.warnings.append(
                         f"{folder_name}: no {src_names or 'selected'} assets "
                         "to remap; packaged as-is.")
+                except ConversionCancelled:
+                    raise
                 except (ConversionError, OSError) as e2:
                     report.warnings.append(f"{folder_name}: {e2}")
                     continue
+            except ConversionCancelled:
+                raise
             except ConversionError as e:
                 report.warnings.append(f"{folder_name}: {e}")
                 continue
@@ -1080,6 +1126,7 @@ def convert_batch(
 
         if game_build == "Ray tracing":
             report.warnings.extend(park_addon_textures(staging_root))
+            report.warnings.extend(enable_cloth_cutouts(staging_root))
 
         if write_log:
             write_batch_log_to_staging(
@@ -1319,6 +1366,8 @@ def convert_game_build(
                     tag_build_modinfo_description=tag_build_modinfo_description,
                     settings=settings,
                 )
+            except ConversionCancelled:
+                raise
             except (ConversionError, OSError) as exc:
                 report.warnings.append(f"{folder_name}: {exc}")
                 continue

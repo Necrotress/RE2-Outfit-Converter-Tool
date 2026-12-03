@@ -26,6 +26,31 @@ def test_cancel_flag_raises_and_clears():
     raise_if_cancelled()
 
 
+def test_a_batch_cancel_is_not_reported_as_a_failed_convert(tmp_path, monkeypatch):
+    from re2_outfit_converter.analyzer import AnalysisResult
+    from re2_outfit_converter.converter import convert_batch
+    from re2_outfit_converter.outfits import CLAIRE_OUTFIT_BY_KEY
+    from re2_outfit_converter.reports import BatchItem
+
+    def _stop(*_args, **_kwargs):
+        raise ConversionCancelled("stop")
+
+    monkeypatch.setattr(
+        "re2_outfit_converter.converter.convert_with_ops", _stop,
+    )
+    reset_cancel()
+    item = BatchItem(analysis=AnalysisResult(root=tmp_path), label="mod")
+    with pytest.raises(ConversionCancelled):
+        convert_batch(
+            [item],
+            CLAIRE_OUTFIT_BY_KEY["jacket"],
+            CLAIRE_OUTFIT_BY_KEY["noir"],
+            tmp_path / "out",
+            "batch",
+            tag_output=False,
+        )
+
+
 def test_wait_blender_kills_process_on_cancel():
     reset_cancel()
     proc = subprocess.Popen(

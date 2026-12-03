@@ -239,12 +239,22 @@ def convert_costume_ui(
         )
 
     file_re = _ui_file_re(ui_row)
+    source_ids = {source.ui_id for source in sources}
+    if ui_row == "01":
+        by_ui = CLAIRE_OUTFIT_BY_UI_ID
+    elif ui_row == "00":
+        by_ui = LEON_OUTFIT_BY_UI_ID
+    else:
+        by_ui = {}
     for path in list(_iter_ui_files(ui_root, ui_row=ui_row)):
         m = file_re.match(path.name)
         if not m:
             continue
         old_id = m.group(1)
-        if old_id == target.ui_id:
+        if old_id == target.ui_id or old_id in source_ids:
+            continue
+        owner = by_ui.get(old_id)
+        if owner is not None and owner.supports_costume_ui:
             continue
         fake = Outfit(
             key=f"_ui_{old_id}",

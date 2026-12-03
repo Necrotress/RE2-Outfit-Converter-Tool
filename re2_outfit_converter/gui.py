@@ -6,6 +6,7 @@ import os
 import shutil
 import threading
 import tkinter as tk
+import tkinter.font as tkfont
 import tkinter.filedialog  # noqa: F401
 import tkinter.messagebox  # noqa: F401
 from dataclasses import dataclass
@@ -27,24 +28,23 @@ from .analyzer import (
     game_build_direction,
     game_build_for,
     game_label_for,
+    opposite_game_build,
 )
 from .archive import ModSource
 from .gui_analysis import (
+    chip_label,
     collect_warnings,
-    count_patch_skips,
-    format_mod_row,
-    format_multi_outfit_row,
-    format_outfit_row,
+    detection_names,
+    format_loaded_headline,
     is_game_build_load,
+    visible_ui_mode,
 )
 from .gui_name_pack import open_name_pack_dialog, preview_hex_for_name
 from .gui_settings import open_settings_dialog
 from .gui_workers import analyze_paths, convert_game_builds, convert_loaded
 from .name_ui import (
-    SHARED_NAME_PACK_HINT,
     active_convert_name_target,
     collect_display_names_by_target,
-    from_checkbox_label,
     is_convert_namable,
     uses_shared_name_pack,
 )
@@ -74,7 +74,6 @@ from .settings import (
 
 DELETE_ACTION = "Delete 🗑"
 INCOMPLETE_COLOR = "#e74c3c"
-FOCUS_COLOR = "#5dade2"
 
 # Re-export for callers that historically imported these from gui.
 __all__ = ["App", "LoadedMod", "run", "app_dir", "settings_path", "default_output_dir"]
@@ -157,6 +156,22 @@ def _settings_gear_image() -> ctk.CTkImage | None:
     return ctk.CTkImage(light_image=img, dark_image=img, size=(18, 18))
 
 
+def _folder_image() -> ctk.CTkImage | None:
+    """White folder glyph for the output browse button."""
+    try:
+        from PIL import Image, ImageDraw
+    except ImportError:
+        return None
+    size = 64
+    mask = Image.new("L", (size, size), 0)
+    draw = ImageDraw.Draw(mask)
+    draw.polygon([(6, 24), (6, 16), (26, 16), (32, 24)], fill=255)
+    draw.rounded_rectangle((6, 22, 58, 50), radius=6, fill=255)
+    img = Image.new("RGBA", (size, size), (245, 245, 245, 255))
+    img.putalpha(mask)
+    return ctk.CTkImage(light_image=img, dark_image=img, size=(18, 18))
+
+
 def _costume_names_image() -> ctk.CTkImage | None:
     """White clothing-tag glyph for the Costume names button."""
     try:
@@ -175,6 +190,62 @@ def _costume_names_image() -> ctk.CTkImage | None:
     return ctk.CTkImage(light_image=img, dark_image=img, size=(18, 18))
 
 
+def _chip_fill(color: str) -> tuple[int, int, int, int]:
+    color = color.lstrip("#")
+    return tuple(int(color[i:i + 2], 16) for i in (0, 2, 4)) + (255,)
+
+
+def _from_chip_image(text: str, fill: str, text_color: str, strike: bool):
+    """Pill with the right quarter red and a drawn X. Returns image and the X start."""
+    try:
+        from PIL import Image, ImageDraw, ImageFont
+    except ImportError:
+        return None, 0, 0
+    font = None
+    for path in ("segoeui.ttf", r"C:\Windows\Fonts\segoeui.ttf"):
+        try:
+            font = ImageFont.truetype(path, 52)
+            break
+        except OSError:
+            font = None
+    if font is None:
+        font = ImageFont.load_default()
+    probe = ImageDraw.Draw(Image.new("RGB", (1, 1)))
+    box = probe.textbbox((0, 0), text or " ", font=font)
+    text_w = box[2] - box[0]
+    text_h = box[3] - box[1]
+    scale = 4
+    body = 12 * scale + text_w + 8 * scale
+    close_w = max(scale, round(body / 3))
+    width = body + close_w
+    height = 28 * scale
+    cut = width - close_w
+    img = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(img)
+    draw.rounded_rectangle(
+        (0, 0, width - 1, height - 1), radius=10 * scale, fill=_chip_fill(fill))
+    red = (192, 57, 43, 255)
+    draw.rounded_rectangle((cut, 0, width - 1, height - 1), radius=10 * scale, fill=red)
+    draw.rectangle((cut, 0, cut + 10 * scale, height - 1), fill=red)
+    ink = _chip_fill(text_color)
+    tx = 12 * scale
+    ty = (height - text_h) / 2 - box[1]
+    draw.text((tx, ty), text, font=font, fill=ink)
+    if strike:
+        mid = height / 2
+        draw.line((tx, mid, tx + text_w, mid), fill=ink, width=2 * scale)
+    cx = cut + close_w / 2
+    cy = height / 2
+    arm = max(scale, round(min(close_w, height) * 0.22))
+    white = (255, 255, 255, 255)
+    draw.line((cx - arm, cy - arm, cx + arm, cy + arm), fill=white, width=3 * scale)
+    draw.line((cx - arm, cy + arm, cx + arm, cy - arm), fill=white, width=3 * scale)
+    shown = (width // scale, height // scale)
+    img = img.resize(shown, Image.Resampling.LANCZOS)
+    image = ctk.CTkImage(light_image=img, dark_image=img, size=shown)
+    return image, shown[0] - (close_w // scale), shown[0]
+
+
 class App(_Root):
     def __init__(self):
         ctk.set_appearance_mode("dark")
@@ -182,7 +253,7 @@ class App(_Root):
         super().__init__()
 
         self.title(f"RE2 Remake Outfit Converter  v{__version__}")
-        self.minsize(715, 590)
+        self.minsize(640, 590)
         ctk.set_widget_scaling(1.0)
         ctk.set_window_scaling(1.0)
         icon = icon_path()
@@ -218,9 +289,10 @@ class App(_Root):
 
         self._restore_geometry()
         self._build_ui()
-        if HAS_DND:
-            self.drop_target_register(DND_FILES)
-            self.dnd_bind("<<Drop>>", self._on_drop)
+        # The card covers the root, so a drop on "Drop a mod" never hits a
+        # target registered only on the window. Register after the window
+        # is mapped; registering before that misses the drop on Windows.
+        self.after_idle(self._register_file_drop)
         self.bind("<Configure>", self._on_window_configure)
         self.protocol("WM_DELETE_WINDOW", self._on_close)
 
@@ -228,8 +300,7 @@ class App(_Root):
 
     def _build_ui(self):
         self.grid_columnconfigure(0, weight=1)
-        self.grid_rowconfigure(1, weight=1)
-        self.grid_rowconfigure(2, weight=1)
+        self.grid_rowconfigure(3, weight=1)
 
         header = ctk.CTkFrame(self, fg_color="transparent")
         header.grid(row=0, column=0, sticky="ew", padx=20, pady=(16, 0))
@@ -237,19 +308,20 @@ class App(_Root):
         header.grid_columnconfigure(2, weight=1, uniform="header")
         title_row = ctk.CTkFrame(header, fg_color="transparent")
         title_row.grid(row=0, column=1)
-        ctk.CTkLabel(
+        self.title_label = ctk.CTkLabel(
             title_row,
-            text="RE2 Remake Outfit Converter",
+            text="Outfit conversion",
             font=ctk.CTkFont(size=18, weight="bold"),
-            anchor="w",
-        ).pack(side="left")
+            anchor="center",
+        )
+        self.title_label.pack()
         ctk.CTkLabel(
             title_row,
             text=f"v{__version__}",
             font=ctk.CTkFont(size=13),
             text_color=DIM,
-            anchor="w",
-        ).pack(side="left", padx=(10, 0), pady=(3, 0))
+            anchor="center",
+        ).pack()
         header_btns = ctk.CTkFrame(header, fg_color="transparent")
         header_btns.grid(row=0, column=2, sticky="e")
         self._names_image = _costume_names_image()
@@ -282,81 +354,71 @@ class App(_Root):
         self._bind_tooltip(self._gear_btn, "Settings")
 
         mod = ctk.CTkFrame(self, corner_radius=16)
-        mod.grid(row=1, column=0, sticky="nsew", padx=20, pady=(14, 8))
+        mod.grid(row=1, column=0, sticky="ew", padx=20, pady=(14, 0))
         mod.grid_columnconfigure(0, weight=1)
+        self._mod_card = mod
 
-        self._idle_subtitle = (
-            "Folder, zip, rar, or 7z" if HAS_DND
-            else "Select a mod folder or archive")
         self._idle_headline_font = ctk.CTkFont(size=22, weight="bold")
         self._loaded_headline_font = ctk.CTkFont(size=16, weight="bold")
         self.drop_label = ctk.CTkLabel(
             mod, text="Drop a mod",
             font=self._idle_headline_font,
-            anchor="w", justify="left")
+            anchor="center", justify="center")
         self.drop_label.grid(
             row=0, column=0, sticky="ew", padx=20, pady=(22, 0))
 
         self.path_label = ctk.CTkLabel(
-            mod, text=self._idle_subtitle, text_color=DIM,
-            anchor="w", justify="left",
+            mod, text="", text_color=DIM,
+            anchor="center", justify="center",
             font=ctk.CTkFont(size=13))
         self.path_label.grid(row=1, column=0, sticky="ew", padx=20, pady=(4, 0))
+        self.path_label.grid_remove()
 
         browse = ctk.CTkFrame(mod, fg_color="transparent")
-        browse.grid(row=2, column=0, pady=(14, 0))
+        browse.grid(row=2, column=0, pady=(14, 8))
+        browse_btns = ctk.CTkFrame(browse, fg_color="transparent")
+        browse_btns.grid(row=0, column=0)
         _quiet_button(
-            browse, "Folder", self._browse_folder, width=96,
+            browse_btns, "Folder", self._browse_folder, width=96,
         ).pack(side="left", padx=(0, 8))
         _quiet_button(
-            browse, "Archive", self._browse_archive, width=96,
+            browse_btns, "Archive", self._browse_archive, width=96,
         ).pack(side="left")
+        self._detect_host = ctk.CTkFrame(browse, fg_color="transparent")
+        self._detect_host.grid(row=1, column=0, pady=(8, 0))
+        self._detect_host.grid_remove()
+        self._detect_names: list[str] = []
+        self._detect_row_key: tuple = ()
+        self.detected_sentence = ctk.CTkLabel(
+            browse, text="", anchor="center", justify="center",
+            text_color=DIM, font=ctk.CTkFont(size=13))
+        self.detected_sentence.grid(row=2, column=0, pady=(6, 0))
+        self.detected_sentence.grid_remove()
 
-        self.facts_row = ctk.CTkFrame(mod, fg_color="transparent")
-        self.facts_row.grid(row=3, column=0, sticky="ew", padx=20, pady=(16, 0))
-        self.facts_row.grid_columnconfigure(1, weight=1)
-        self.facts_row.grid_columnconfigure(3, weight=1)
-        fact_font = ctk.CTkFont(size=12)
-        ctk.CTkLabel(
-            self.facts_row, text="Outfits", width=72, anchor="w",
-            text_color=DIM, font=fact_font,
-        ).grid(row=0, column=0, sticky="nw")
-        outfit_val = ctk.CTkLabel(
-            self.facts_row, text="-", anchor="w", justify="left")
-        outfit_val.grid(row=0, column=1, sticky="ew", padx=(8, 18))
-        ctk.CTkLabel(
-            self.facts_row, text="Build", width=52, anchor="w",
-            text_color=DIM, font=fact_font,
-        ).grid(row=0, column=2, sticky="nw")
-        game_val = ctk.CTkLabel(
-            self.facts_row, text="-", anchor="w", justify="left")
-        game_val.grid(row=0, column=3, sticky="ew")
-        self.info_rows = {
-            "mod": self.drop_label,
-            "outfit": outfit_val,
-            "game": game_val,
-        }
+        self.info_rows = {"mod": self.drop_label}
 
-        out = ctk.CTkFrame(mod, fg_color="transparent")
-        out.grid(row=4, column=0, sticky="ew", padx=20, pady=(18, 18))
-        out.grid_columnconfigure(1, weight=1)
-        ctk.CTkLabel(
-            out, text="Output", width=72, anchor="w", text_color=DIM,
-            font=fact_font,
-        ).grid(row=0, column=0, sticky="w")
-        self.out_var = tk.StringVar(value=initial_output_dir(self.settings))
-        self.out_entry = ctk.CTkEntry(out, textvariable=self.out_var, height=32)
-        self.out_entry.grid(row=0, column=1, sticky="ew", padx=(8, 8))
-        _quiet_button(
-            out, "...", self._browse_output, width=36,
-        ).grid(row=0, column=2)
+        mode_tab = ctk.CTkFrame(self, fg_color="transparent")
+        mode_tab.grid(row=2, column=0, sticky="ew", padx=20, pady=(8, 6))
+        mode_tab.grid_columnconfigure(0, weight=1)
+        self.mode_btn = _quiet_button(
+            mode_tab, "Build conversion", self._toggle_ui_mode,
+            width=176, corner_radius=8,
+        )
+        self.mode_btn.grid(row=0, column=0)
 
         bottom = ctk.CTkFrame(self, corner_radius=16)
-        bottom.grid(row=2, column=0, sticky="nsew", padx=20, pady=(0, 18))
+        bottom.grid(row=3, column=0, sticky="nsew", padx=20, pady=(0, 14))
         bottom.grid_columnconfigure(0, weight=1)
+        bottom.grid_rowconfigure(4, weight=1)
 
-        conv = ctk.CTkFrame(bottom, fg_color="transparent")
-        conv.grid(row=0, column=0, sticky="ew", padx=20, pady=(18, 4))
+        fact_font = ctk.CTkFont(size=12)
+        self._chip_font = ctk.CTkFont(size=13)
+        self._chip_font_off = ctk.CTkFont(size=13, overstrike=True)
+        self._from_chip_rows: list[tuple] = []
+
+        conv = ctk.CTkFrame(bottom, fg_color="transparent", height=0)
+        self._outfit_block = conv
+        conv.grid(row=1, column=0, sticky="ew", padx=20, pady=(10, 2))
         conv.grid_columnconfigure(0, weight=1)
 
         self.from_label = ctk.CTkLabel(
@@ -364,102 +426,124 @@ class App(_Root):
             font=ctk.CTkFont(size=12))
         self.from_label.grid(row=0, column=0, sticky="w")
 
-        # Sizes to content and wraps; avoids a tall empty scroll area.
         self.from_checks_frame = ctk.CTkFrame(conv, fg_color="transparent")
-        self.from_checks_frame.grid(row=1, column=0, sticky="ew", pady=(6, 2))
+        self.from_checks_frame.grid(row=1, column=0, sticky="ew", pady=(6, 0))
+        self.from_checks_frame.grid_columnconfigure(0, weight=1, uniform="from")
+        self.from_checks_frame.grid_columnconfigure(1, weight=1, uniform="from")
 
-        menus = ctk.CTkFrame(conv, fg_color="transparent")
-        self.menus_row = menus
-        menus.grid(row=2, column=0, sticky="ew", pady=(12, 0))
-        menus.grid_columnconfigure(0, weight=1)
-        menus.grid_columnconfigure(1, weight=1)
+        self._choice_row = ctk.CTkFrame(bottom, fg_color="transparent")
+        self._choice_row.grid(row=2, column=0, sticky="ew", padx=20, pady=(8, 2))
+        self._choice_row.grid_columnconfigure(0, weight=1)
 
-        self.to_col = ctk.CTkFrame(menus, fg_color="transparent")
-        self.to_col.grid(row=0, column=0, sticky="ew", padx=(0, 12))
-        self.to_col.grid_columnconfigure(0, weight=1)
+        build_block = ctk.CTkFrame(self._choice_row, fg_color="transparent")
+        self._build_block = build_block
+        build_block.grid(row=0, column=1, sticky="e", padx=(16, 0))
+        ctk.CTkLabel(
+            build_block, text="Build", anchor="w", text_color=DIM,
+            font=fact_font,
+        ).pack(anchor="w")
+        self.pill_row = ctk.CTkFrame(build_block, fg_color="transparent")
+        self.pill_row.pack(anchor="w", pady=(6, 0))
+        self._build_pills = {}
+        for value in GAME_BUILDS:
+            pill = ctk.CTkLabel(
+                self.pill_row, text=value, anchor="center",
+                corner_radius=10, fg_color="transparent",
+                border_width=1, border_color=QUIET_BORDER,
+                font=self._chip_font, padx=10, pady=4)
+            pill.pack(side="left", padx=(0, 6))
+
+            def _pick(_event=None, choice=value):
+                self._choose_build(choice)
+
+            pill.bind("<Button-1>", _pick)
+            self._build_pills[value] = pill
+        self._detected_build = ""
+
+        self.to_cluster = ctk.CTkFrame(
+            self._choice_row, fg_color="transparent", height=0)
+        self.to_cluster.grid(row=0, column=0, sticky="w")
         self.to_label = ctk.CTkLabel(
-            self.to_col, text="Convert to", anchor="w", text_color=DIM,
-            font=ctk.CTkFont(size=12))
-        self.to_label.grid(row=0, column=0, sticky="w")
+            self.to_cluster, text="Convert to", anchor="w", text_color=DIM,
+            font=ctk.CTkFont(size=12),
+        )
+        self.to_label.pack(anchor="w")
         to_labels = self._to_menu_values()
         self.to_var = tk.StringVar(value=to_labels[0] if to_labels else "-")
         self.to_menu = ctk.CTkOptionMenu(
-            self.to_col, variable=self.to_var,
-            values=to_labels or ["-"], width=240,
+            self.to_cluster, variable=self.to_var,
+            values=to_labels or ["-"], width=140,
             state="disabled",
             command=self._on_target_outfit_changed)
-        self.to_menu.grid(row=1, column=0, sticky="ew", pady=(6, 0))
+        self.to_menu.pack(anchor="w", pady=(6, 0))
+        self._fit_to_menu()
 
-        self.game_col = ctk.CTkFrame(menus, fg_color="transparent")
-        self.game_col.grid(row=0, column=1, sticky="ew")
-        self.game_col.grid_columnconfigure(0, weight=1)
-        self.game_label = ctk.CTkLabel(
-            self.game_col, text="Game build", anchor="w", text_color=DIM,
-            font=ctk.CTkFont(size=12))
-        self.game_label.grid(row=0, column=0, sticky="w")
+        out = ctk.CTkFrame(bottom, fg_color="transparent")
+        out.grid(row=0, column=0, sticky="ew", padx=(20, 32), pady=(16, 4))
+        ctk.CTkLabel(
+            out, text="Output", width=72, anchor="w", text_color=DIM,
+            font=fact_font,
+        ).pack(side="left")
+        self.out_var = tk.StringVar(value=initial_output_dir(self.settings))
+        browse_out = _quiet_button(
+            out, "", self._browse_output, width=36,
+        )
+        self._folder_image = _folder_image()
+        if self._folder_image is not None:
+            browse_out.configure(image=self._folder_image, text="")
+        else:
+            browse_out.configure(text="...")
+        browse_out.pack(side="right", padx=(10, 0))
+        self.out_entry = ctk.CTkEntry(
+            out, textvariable=self.out_var, height=32, width=80,
+        )
+        self.out_entry.pack(side="left", fill="x", expand=True, padx=(8, 0))
+
         self.game_var = tk.StringVar(value=GAME_BUILDS[0])
-        self.game_menu = ctk.CTkOptionMenu(
-            self.game_col, variable=self.game_var,
-            values=list(GAME_BUILDS), width=220,
-            state="disabled")
-        self.game_menu.grid(row=1, column=0, sticky="ew", pady=(6, 0))
-        self.game_var.trace_add(
-            "write", lambda *_args: self._sync_build_direction())
+        self.game_var.trace_add("write", lambda *_args: self._on_game_var())
 
         self.build_direction = ctk.CTkLabel(
             conv, text="", anchor="w",
             font=ctk.CTkFont(size=13))
-        self.build_hint = ctk.CTkLabel(
-            conv,
-            text=(
-                "Meshes and materials use Blender; prefabs and physics "
-                "chains are copied, not rewritten."
-            ),
-            text_color=DIM, anchor="w",
-            font=ctk.CTkFont(size=11), justify="left")
 
-        opts = ctk.CTkFrame(bottom, fg_color="transparent")
-        opts.grid(row=1, column=0, sticky="ew", padx=20, pady=(8, 4))
+        opts = ctk.CTkFrame(bottom, fg_color="transparent", height=0)
+        self._name_block = opts
+        opts.grid(row=3, column=0, sticky="ew", padx=20, pady=(6, 2))
         opts.grid_columnconfigure(0, weight=1)
 
         name_row = ctk.CTkFrame(opts, fg_color="transparent")
         self.name_row = name_row
         name_row.grid(row=0, column=0, sticky="ew")
-        name_row.grid_columnconfigure(0, weight=1)
+        name_row.grid_columnconfigure(1, weight=1)
 
         self.set_name_var = tk.BooleanVar(
             value=bool(self.settings.get("set_outfit_name", False)))
         self.set_name_cb = ctk.CTkCheckBox(
-            name_row, text="Set in-game outfit name",
+            name_row, text="Outfit Name",
             variable=self.set_name_var,
             command=self._on_set_name_toggled,
             height=28)
-        self.set_name_cb.grid(row=0, column=0, sticky="w")
+        self.set_name_cb.grid(row=0, column=0, sticky="w", padx=(0, 12))
         self._bind_tooltip(
             self.set_name_cb,
-            "Sets the costume-select name shown in-game.\n"
-            "Claire: Elza / Noir / Military on Convert.\n"
-            "Leon: Noir / Arklay Sheriff on Convert.\n"
-            "Base Jacket/Tank/Classic* and Leon Casual/Police*\n"
-            "share name files — use Costume names instead.\n"
-            "<COLOR FF4040>Name</COLOR> previews that color here.")
+            "Costume menu name. A color tag tints the text.")
 
         self.outfit_name_var = tk.StringVar(value="")
         self.outfit_name_entry = ctk.CTkEntry(
             name_row, textvariable=self.outfit_name_var,
-            placeholder_text="In-game outfit name", height=28,
+            placeholder_text="Outfit name", height=28,
             state="disabled")
         self._outfit_name_default_color = (
             ctk.ThemeManager.theme["CTkEntry"]["text_color"])
         # Always gridded so Convert-to switches don't resize the window.
-        self.outfit_name_entry.grid(
-            row=1, column=0, sticky="ew", pady=(8, 0))
+        self.outfit_name_entry.grid(row=0, column=1, sticky="ew")
         self.outfit_name_var.trace_add("write", self._on_outfit_name_typed)
 
         self.name_hint = ctk.CTkLabel(
             opts, text="", text_color=DIM, anchor="w",
-            font=ctk.CTkFont(size=11), height=18)
+            font=ctk.CTkFont(size=11), height=16)
         self.name_hint.grid(row=1, column=0, sticky="ew", pady=(1, 0))
+        self.name_hint.grid_remove()
 
         self.convert_btn = ctk.CTkButton(
             bottom, text="Convert", height=42, state="disabled",
@@ -467,10 +551,10 @@ class App(_Root):
             font=ctk.CTkFont(size=15, weight="bold"),
             command=self._on_convert_click)
         self.convert_btn.grid(
-            row=2, column=0, sticky="ew", padx=20, pady=(10, 8))
+            row=5, column=0, sticky="ew", padx=20, pady=(8, 6))
 
         progress_row = ctk.CTkFrame(bottom, fg_color="transparent")
-        progress_row.grid(row=3, column=0, sticky="ew", padx=20, pady=(0, 16))
+        progress_row.grid(row=6, column=0, sticky="ew", padx=20, pady=(0, 10))
         progress_row.grid_columnconfigure(0, weight=1)
 
         self.progress_bar = ctk.CTkProgressBar(
@@ -504,11 +588,21 @@ class App(_Root):
         geo = str(self.settings.get("window_geometry", "")).strip()
         if geo:
             try:
-                self.geometry(geo)
+                self.geometry(self._wide_enough(geo))
                 return
             except tk.TclError:
                 pass
         self.geometry("920x720")
+
+    def _wide_enough(self, geo: str) -> str:
+        """Keep the window wide enough for the output row, and undo the 860 force."""
+        width, sep, rest = geo.partition("x")
+        if not sep or not width.isdigit():
+            return geo
+        saved = int(width)
+        if saved < 640 or saved == 860:
+            return f"640x{rest}"
+        return geo
 
     def _capture_geometry(self):
         try:
@@ -530,24 +624,10 @@ class App(_Root):
     def _after_resize(self):
         self._resize_after = None
         self._update_wraplengths()
-        self._relayout_from_checks_if_needed()
+        self._reflow_chips()
+        self._layout_detect_pills()
+        self._fit_to_menu()
         self._capture_geometry()
-
-    def _relayout_from_checks_if_needed(self) -> None:
-        if not self._from_checks:
-            return
-        cols = self._from_check_columns()
-        # Count current columns used by existing grid children.
-        used = {
-            int(child.grid_info().get("column", 0))
-            for child in self.from_checks_frame.winfo_children()
-            if child.winfo_manager() == "grid"
-        }
-        current_cols = (max(used) + 1) if used else 0
-        if current_cols == cols:
-            return
-        # Preserve selection while reflowing columns.
-        self._rebuild_from_checks(select_first=False)
 
     def _update_wraplengths(self):
         try:
@@ -557,10 +637,10 @@ class App(_Root):
         if abs(width - self._last_wrap_width) < 24:
             return
         self._last_wrap_width = width
+        self._reflow_chips()
         for label in [
             self.drop_label, self.path_label,
-            self.info_rows["outfit"], self.info_rows["game"],
-            self.build_direction, self.build_hint,
+            self.detected_sentence, self.build_direction, self.name_hint,
         ]:
             try:
                 label.configure(wraplength=width)
@@ -568,43 +648,63 @@ class App(_Root):
                 pass
 
     def _is_game_build_mode(self) -> bool:
-        return is_game_build_load(m.analysis for m in self.loaded)
+        return visible_ui_mode(
+            self.settings.get("ui_mode", "outfit"),
+            (m.analysis for m in self.loaded),
+        ) == "build"
+
+    def _toggle_ui_mode(self) -> None:
+        """Switch screens. A non-outfit load stays on the build screen."""
+        if is_game_build_load(m.analysis for m in self.loaded):
+            return
+        self.settings["ui_mode"] = (
+            "outfit" if self._is_game_build_mode() else "build")
+        self._save_settings()
+        self._apply_ui_mode()
+
+    def _sync_mode_button(self) -> None:
+        forced = is_game_build_load(m.analysis for m in self.loaded)
+        if self._is_game_build_mode():
+            self.mode_btn.configure(
+                text="Outfit conversion",
+                state="disabled" if forced else "normal",
+            )
+        else:
+            self.mode_btn.configure(text="Build conversion", state="normal")
 
     def _apply_ui_mode(self) -> None:
         game = self._is_game_build_mode()
         if game:
-            self.from_label.grid_remove()
-            self.from_checks_frame.grid_remove()
-            self.name_row.grid_remove()
-            self.name_hint.grid_remove()
+            self._outfit_block.grid_remove()
+            self._name_block.grid_remove()
+            self.to_cluster.grid_remove()
+            self._build_block.grid(
+                row=0, column=0, columnspan=2, sticky="", padx=0)
             self.names_btn.pack_forget()
-            self.build_direction.grid(
-                row=3, column=0, sticky="ew", pady=(8, 0))
-            self.build_hint.grid(
-                row=4, column=0, sticky="ew", pady=(2, 0))
+            self.build_direction.grid_remove()
         else:
+            self._outfit_block.grid(
+                row=1, column=0, sticky="ew", padx=20, pady=(10, 2))
+            self.to_cluster.grid(row=0, column=0, sticky="w")
+            self._build_block.grid(
+                row=0, column=1, columnspan=1, sticky="e", padx=(16, 0))
+            self._name_block.grid(
+                row=3, column=0, sticky="ew", padx=20, pady=(6, 2))
             self.from_label.grid(row=0, column=0, sticky="w")
             self.from_checks_frame.grid(
-                row=1, column=0, sticky="ew", pady=(4, 2))
+                row=1, column=0, sticky="ew", pady=(6, 0))
             self.name_row.grid(row=0, column=0, sticky="ew")
-            self.name_hint.grid(row=1, column=0, sticky="ew", pady=(1, 0))
             if not self.names_btn.winfo_ismapped():
                 self.names_btn.pack(
                     side="left", padx=(0, 8), before=self._gear_btn)
             self.build_direction.grid_remove()
-            self.build_hint.grid_remove()
-        self._layout_to_row(game)
+        self.title_label.configure(
+            text="Build conversion" if game else "Outfit conversion")
+        self._sync_mode_button()
         self._sync_build_direction()
         self._sync_convert_button()
-
-    def _layout_to_row(self, game: bool) -> None:
-        self.to_col.grid_remove()
-        self.game_col.grid_remove()
-        if game:
-            self.game_col.grid(row=0, column=0, sticky="ew")
-        else:
-            self.to_col.grid(row=0, column=0, sticky="ew", padx=(0, 12))
-            self.game_col.grid(row=0, column=1, sticky="ew")
+        if self.loaded:
+            self._sync_game_build()
 
     def _sync_build_direction(self) -> None:
         if not self._is_game_build_mode():
@@ -743,6 +843,33 @@ class App(_Root):
             return False
         return len(self._convertible_source_outfits()) > 1
 
+    def _fit_to_menu(self) -> None:
+        """Size Convert to from its labels, capped by the card width."""
+        menu = getattr(self, "to_menu", None)
+        if menu is None:
+            return
+        try:
+            labels = [str(item) for item in (menu.cget("values") or []) if item]
+        except tk.TclError:
+            return
+        if not labels:
+            return
+        try:
+            import tkinter.font as tkfont
+            measure = tkfont.Font(self, family="Segoe UI", size=13).measure
+            text_w = max(measure(label) for label in labels)
+        except tk.TclError:
+            text_w = max(len(label) for label in labels) * 8
+        width = text_w + 52
+        try:
+            build_w = self._build_block.winfo_reqwidth()
+            room = self.winfo_width() - build_w - 120
+        except tk.TclError:
+            room = 280
+        if room < 96:
+            room = 280
+        menu.configure(width=max(96, min(width, room)))
+
     def _to_menu_values(self) -> list[str]:
         labels = list(outfit_menu_labels(
             self.settings, character=self._active_character()))
@@ -780,6 +907,7 @@ class App(_Root):
                 self.to_var.set(self._outfit_menu_label(src))
             else:
                 self.to_var.set(labels[0])
+        self._fit_to_menu()
 
     def _refresh_convert_menus(self) -> None:
         self._refresh_to_menu()
@@ -838,8 +966,9 @@ class App(_Root):
         self._filling_name = False
         self._name_user_edited = False
         self._refresh_to_menu()
+        self._detected_build = ""
         self.game_var.set(GAME_BUILDS[0])
-        self.game_menu.configure(state="disabled")
+        self._paint_build_pills()
         self._show_idle_mod_card()
         self._rebuild_from_checks(select_first=True)
         self._apply_ui_mode()
@@ -848,17 +977,14 @@ class App(_Root):
         self.drop_label.configure(
             text="Drop a mod", anchor="center", justify="center",
             font=self._idle_headline_font)
-        self.path_label.grid()
-        self.path_label.configure(
-            text=self._idle_subtitle, anchor="center", justify="center")
-        self.info_rows["outfit"].configure(text="-")
-        self.info_rows["game"].configure(text="-")
-        self.facts_row.grid_remove()
+        self.path_label.grid_remove()
+        self._show_detected_none()
 
     def _clear_from_checks(self) -> None:
         for child in self.from_checks_frame.winfo_children():
             child.destroy()
         self._from_checks.clear()
+        self._from_chip_rows = []
 
     def _rebuild_from_checks(self, *, select_first: bool = True) -> None:
         self._incomplete = self._collect_incomplete() if self.loaded else {}
@@ -876,6 +1002,7 @@ class App(_Root):
             self._active_source_key = None
             self.to_menu.configure(state="disabled")
             self.convert_btn.configure(state="disabled")
+            self._sync_to_label()
             self._sync_name_ui()
             return
 
@@ -889,10 +1016,12 @@ class App(_Root):
                 checked_keys = {outfits[0].key}
         else:
             checked_keys = prev_checked & outfit_keys
-            if not checked_keys:
+            if not checked_keys and prev_checked:
                 checked_keys = {outfits[0].key}
 
-        if prev_active in checked_keys:
+        if not checked_keys:
+            pick_key = None
+        elif prev_active in checked_keys:
             pick_key = prev_active
         else:
             pick_key = next(
@@ -901,60 +1030,45 @@ class App(_Root):
             )
 
         self._suppress_from_toggle = True
-        # Wrap into columns so checkboxes stay inside the window.
-        cols = self._from_check_columns()
-        for c in range(max(cols, 3)):
-            self.from_checks_frame.grid_columnconfigure(
-                c, weight=1 if c < cols else 0, uniform="from")
-        for i, outfit in enumerate(outfits):
-            r, c = divmod(i, cols)
-            cell = ctk.CTkFrame(self.from_checks_frame, fg_color="transparent")
-            cell.grid(row=r, column=c, sticky="ew", padx=(0, 10), pady=2)
+        chips = []
+        for outfit in outfits:
             var = tk.BooleanVar(value=(outfit.key in checked_keys))
             reason = self._incomplete.get(outfit.key)
-            label = self._outfit_menu_label(outfit)
-            cb = ctk.CTkCheckBox(
-                cell,
-                text=from_checkbox_label(
-                    outfit,
-                    incomplete=bool(reason),
-                    focused=False,
-                    base_label=label,
-                ),
-                variable=var,
-                command=lambda o=outfit: self._on_from_check_toggled(o),
+            text = chip_label(outfit)
+            chip = ctk.CTkLabel(
+                self.from_checks_frame,
+                text="",
+                fg_color="transparent",
+                padx=0, pady=0,
             )
-            cb.pack(side="left", anchor="w")
+            chip.bind(
+                "<Button-1>",
+                lambda event, o=outfit: self._on_from_chip_click(o, event))
             if reason:
-                self._bind_tooltip(cb, reason)
+                self._bind_tooltip(chip, reason)
             self._from_checks.append({
                 "outfit": outfit,
                 "var": var,
-                "cb": cb,
-                "base_label": label,
+                "chip": chip,
+                "base_label": text,
             })
+            chips.append(chip)
             if outfit.key not in self._outfit_display_names:
                 self._outfit_display_names[outfit.key] = (
-                    self._name_seed_for(outfit.key) or label)
+                    self._name_seed_for(outfit.key) or self._outfit_menu_label(
+                        outfit))
             if outfit.key not in self._outfit_to_choice:
                 self._outfit_to_choice[outfit.key] = (
                     self._outfit_menu_label(outfit))
+        self._from_chip_rows = [(self.from_checks_frame, chips)]
+        self._place_from_chips(chips)
         self._suppress_from_toggle = False
         self._active_source_key = pick_key
         self._apply_source_selection_ui()
+        self.after_idle(self._reflow_chips)
+        self.after(50, self._reflow_chips)
 
-    def _from_check_columns(self) -> int:
-        """How many checkbox columns fit in the current window width."""
-        try:
-            width = int(self.winfo_width())
-        except tk.TclError:
-            width = 0
-        if width < 200:
-            width = 960  # default / pre-map fallback
-        # ~240px per checkbox column (label + padding).
-        return max(1, min(3, (width - 100) // 240))
-
-    def _on_from_check_toggled(self, outfit: Outfit) -> None:
+    def _on_from_chip_click(self, outfit: Outfit, event) -> None:
         if self._suppress_from_toggle:
             return
         row = next(
@@ -963,28 +1077,38 @@ class App(_Root):
         )
         if row is None:
             return
-        checked = bool(row["var"].get())
+        shown = max(row["chip"].winfo_width(), 1)
+        px = row.get("chip_px") or shown
+        cut = row.get("close_at", int(shown * 0.75))
+        if event.x >= cut * shown / px:
+            self._exclude_from_chip(row)
+            return
+        self._focus_from_chip(row)
+
+    def _remember_active_choice(self) -> None:
         self._persist_active_name()
         if self._active_source_key is not None:
             self._outfit_to_choice[self._active_source_key] = self.to_var.get()
-        if checked:
-            # Focus this row's Convert-to settings; keep other ticks.
-            self._active_source_key = outfit.key
-        elif self._active_source_key != outfit.key:
-            # Clicking another already-ticked box toggles it off briefly —
-            # treat that as "edit this slot" and keep it ticked.
-            self._suppress_from_toggle = True
-            row["var"].set(True)
-            self._suppress_from_toggle = False
-            self._active_source_key = outfit.key
-        else:
-            # Untick the focused slot for real.
-            other = next(
+
+    def _focus_from_chip(self, row: dict) -> None:
+        """Include this slot and point Convert to at it."""
+        self._remember_active_choice()
+        row["var"].set(True)
+        self._active_source_key = row["outfit"].key
+        self._apply_source_selection_ui()
+
+    def _exclude_from_chip(self, row: dict) -> None:
+        """Leave this slot out of the convert. The name click does not do this."""
+        if not bool(row["var"].get()):
+            return
+        self._remember_active_choice()
+        row["var"].set(False)
+        if self._active_source_key == row["outfit"].key:
+            self._active_source_key = next(
                 (r["outfit"].key for r in self._from_checks
-                 if r["outfit"].key != outfit.key and bool(r["var"].get())),
+                 if r["outfit"].key != row["outfit"].key and bool(r["var"].get())),
                 None,
             )
-            self._active_source_key = other
         self._apply_source_selection_ui()
 
     def _apply_source_selection_ui(self) -> None:
@@ -995,11 +1119,10 @@ class App(_Root):
             active = checked[0].key if checked else None
             self._active_source_key = active
 
-        for row in self._from_checks:
-            row["cb"].configure(state="normal")
-
         if not checked:
             self.to_menu.configure(state="disabled")
+            self._paint_from_chips()
+            self._sync_to_label()
             self._sync_convert_button()
             self._sync_name_ui()
             return
@@ -1022,35 +1145,51 @@ class App(_Root):
                 self._outfit_menu_label(src) if src else labels[0])
             if src is not None:
                 self._outfit_to_choice[src.key] = self.to_var.get()
-        self._refresh_from_focus_labels()
+        self._paint_from_chips()
+        self._sync_to_label()
         self._load_active_name()
         self._sync_name_ui()
 
-    def _refresh_from_focus_labels(self) -> None:
-        """Show ▸ on the focused From row; keep incomplete color when needed."""
+    def _paint_from_chips(self) -> None:
+        """Struck-through slots are left out. Teal is the one Convert to edits."""
         active = self._active_source_key
         for row in self._from_checks:
-            outfit = row["outfit"]
-            reason = self._incomplete.get(outfit.key)
-            focused = outfit.key == active
-            text = from_checkbox_label(
-                outfit,
-                incomplete=bool(reason),
-                focused=focused,
-                base_label=row.get("base_label") or self._outfit_menu_label(
-                    outfit),
-            )
-            kwargs: dict = {"text": text}
-            if reason:
-                kwargs["text_color"] = INCOMPLETE_COLOR
-            elif focused:
-                kwargs["text_color"] = FOCUS_COLOR
+            included = bool(row["var"].get())
+            editing = included and row["outfit"].key == active
+            incomplete = bool(self._incomplete.get(row["outfit"].key))
+            if not included:
+                color = INCOMPLETE_COLOR if incomplete else "#6e6e6e"
+                fill = "#242424"
+                strike = True
+            elif editing:
+                color = INCOMPLETE_COLOR if incomplete else "#ffffff"
+                fill = CONVERT
+                strike = False
             else:
-                kwargs["text_color"] = ("gray10", "gray90")
+                color = INCOMPLETE_COLOR if incomplete else "#f2f2f2"
+                fill = "#134e4a"
+                strike = False
+            image, cut, px = _from_chip_image(
+                row.get("base_label") or "", fill, color, strike)
+            if image is None:
+                continue
+            row["chip_image"] = image
+            row["close_at"] = cut
+            row["chip_px"] = px
             try:
-                row["cb"].configure(**kwargs)
+                row["chip"].configure(image=image, text="", width=px)
             except tk.TclError:
                 pass
+
+    def _sync_to_label(self) -> None:
+        """Name the menu after the chip it edits when several sources are loaded."""
+        if len(self._from_checks) <= 1:
+            text = "Convert to"
+        else:
+            active = self._selected_source_outfit()
+            text = f"{chip_label(active)} to" if active else "Convert to"
+        self.to_label.configure(text=text)
+        self._fit_to_menu()
 
     def _selected_source_outfit(self) -> Outfit | None:
         if self._active_source_key is None:
@@ -1116,7 +1255,8 @@ class App(_Root):
                 continue
             target = self._outfit_from_menu_label(choice)
             if target is None:
-                continue
+                target = outfit
+                self._outfit_to_choice[outfit.key] = self._outfit_menu_label(outfit)
             ops.append(OutfitOp(source=outfit, target=target))
         return ops
 
@@ -1176,34 +1316,36 @@ class App(_Root):
 
         if not supported:
             self.set_name_cb.configure(
-                state="disabled", text="Set in-game outfit name")
-            self._set_name_entry_enabled(
-                False, placeholder="In-game outfit name")
+                state="disabled", text="Outfit Name")
+            self._set_name_entry_enabled(False, placeholder="Outfit name")
             if active_delete and self._delete_action_available():
-                self.name_hint.configure(
-                    text="Delete strips this slot; other ticked outfits "
-                         "still convert.")
+                self._set_name_hint("Deletes this slot only.")
             elif active is not None and converting:
                 dest_outfit = None if (choice or "").startswith("Delete") else (
                     self._outfit_from_menu_label(choice))
                 if uses_shared_name_pack(dest_outfit):
-                    self.name_hint.configure(text=SHARED_NAME_PACK_HINT)
+                    self._set_name_hint("Costume names.")
                 else:
                     dest = "(Delete)" if dest_outfit is None else dest_outfit.name
-                    self.name_hint.configure(text=f"{dest} can't be renamed")
+                    self._set_name_hint(f"{dest} can't be renamed")
             else:
-                self.name_hint.configure(text="")
+                self._set_name_hint("")
             return
 
         self.set_name_cb.configure(
-            state="normal" if converting else "disabled")
-        self.set_name_cb.configure(
-            text=f"Set in-game name for {name_target.name}")
+            state="normal" if converting else "disabled",
+            text="Outfit Name")
         can_edit = bool(self.set_name_var.get() and converting)
-        self._set_name_entry_enabled(
-            can_edit,
-            placeholder=f"In-game name for {name_target.name}")
-        self.name_hint.configure(text="")
+        self._set_name_entry_enabled(can_edit, placeholder="Outfit name")
+        self._set_name_hint("")
+
+    def _set_name_hint(self, text: str) -> None:
+        if text:
+            self.name_hint.configure(text=text)
+            self.name_hint.grid(row=1, column=0, sticky="ew", pady=(1, 0))
+        else:
+            self.name_hint.configure(text="")
+            self.name_hint.grid_remove()
 
     def _refresh_suggested_name(self):
         if not self.loaded:
@@ -1268,8 +1410,24 @@ class App(_Root):
 
     # ---------------------------------------------------------------- input
 
+    def _register_file_drop(self) -> None:
+        if not HAS_DND:
+            return
+        for widget in (self, self._mod_card, self.drop_label, self.path_label):
+            try:
+                widget.drop_target_register(DND_FILES)
+                widget.dnd_bind("<<Drop>>", self._on_drop)
+            except tk.TclError:
+                continue
+
     def _on_drop(self, event):
-        paths = [Path(p) for p in self.tk.splitlist(event.data)]
+        try:
+            raw = self.tk.splitlist(event.data)
+        except tk.TclError:
+            tk.messagebox.showerror(
+                "Could not load mod", "That drop could not be read.")
+            return
+        paths = [Path(str(item)) for item in raw if str(item).strip()]
         if paths:
             self._load_paths(paths)
 
@@ -1297,7 +1455,7 @@ class App(_Root):
         self._busy = True
         self._sync_convert_button()
         self.drop_label.configure(
-            text="Reading…", anchor="w", justify="left",
+            text="Reading…", anchor="center", justify="center",
             font=self._loaded_headline_font)
         self.path_label.grid_remove()
         threading.Thread(target=self._analyze_worker_safe, args=(paths,),
@@ -1334,9 +1492,9 @@ class App(_Root):
             return
 
         self.drop_label.configure(
-            anchor="w", justify="left", font=self._loaded_headline_font)
+            anchor="center", justify="center",
+            font=self._loaded_headline_font)
         self.path_label.grid_remove()
-        self.facts_row.grid()
 
         if len(loaded) == 1:
             self._show_single_analysis(loaded[0])
@@ -1358,44 +1516,177 @@ class App(_Root):
             tk.messagebox.showwarning(
                 "Some mods skipped",
                 "Could not load every selected file:\n\n" + "\n".join(errors[:12]))
-        elif infos:
+        elif infos and not self.path_label.winfo_manager():
             self.path_label.grid()
             self.path_label.configure(
-                text=infos[0], anchor="w", justify="left")
+                text=infos[0], anchor="center", justify="center")
+
+    def _show_loaded_headline(self, loaded) -> None:
+        headline, subtitle = format_loaded_headline(loaded)
+        self.info_rows["mod"].configure(
+            text=headline, anchor="center", justify="center")
+        if subtitle:
+            self.path_label.grid()
+            self.path_label.configure(
+                text=subtitle, anchor="center", justify="center")
+        else:
+            self.path_label.grid_remove()
 
     def _show_single_analysis(self, item: LoadedMod):
-        analysis = item.analysis
-        self.info_rows["mod"].configure(
-            text=format_mod_row(analysis, item.source))
-        outfit_text, outfit_ok = format_outfit_row(analysis)
-        self.info_rows["outfit"].configure(
-            text=outfit_text,
-            text_color=OK_COLOR if outfit_ok else WARN_COLOR)
-        self._show_game_label(analysis.game_label)
+        self._show_loaded_headline([item])
+        self._show_detected([item.analysis])
 
     def _show_multi_analysis(self, loaded: list[LoadedMod]):
-        names = [package_label(m.analysis, m.source) for m in loaded]
-        preview = ", ".join(names[:4])
-        if len(names) > 4:
-            preview += f", +{len(names) - 4} more"
-        self.info_rows["mod"].configure(
-            text=f"{len(loaded)} mods: {preview}")
-        outfit_text, outfit_ok = format_multi_outfit_row(loaded)
-        self.info_rows["outfit"].configure(
-            text=outfit_text,
-            text_color=OK_COLOR if outfit_ok else WARN_COLOR)
-        self._show_game_label(game_label_for(
-            m.analysis for m in loaded))
+        self._show_loaded_headline(loaded)
+        self._show_detected(m.analysis for m in loaded)
 
-    def _show_game_label(self, text: str) -> None:
-        self.info_rows["game"].configure(
-            text=text,
-            text_color=OK_COLOR if text != "-" else DIM)
+    _DETECT_COLORS = {
+        "Claire": "#1d4ed8",
+        "Leon": "#1d4ed8",
+    }
+
+    def _show_detected_none(self) -> None:
+        """Idle: no detection pills and no Detected line."""
+        self._detect_names = []
+        self.detected_sentence.configure(text="")
+        self.detected_sentence.grid_remove()
+        self._layout_detect_pills()
+
+    def _show_detected(self, analyses) -> None:
+        names, note = detection_names(analyses)
+        self._detect_names = names
+        if note:
+            self.detected_sentence.configure(text=note, text_color=DIM)
+            self.detected_sentence.grid(row=2, column=0, pady=(6, 0))
+        else:
+            self.detected_sentence.configure(text="")
+            self.detected_sentence.grid_remove()
+        self._layout_detect_pills()
+
+    def _detect_pill_need(self, text: str) -> int:
+        font = getattr(self, "_detect_measure", None)
+        if font is None:
+            font = tkfont.Font(self, family="Segoe UI", size=13)
+            self._detect_measure = font
+        # Label padding, the gap to the next pill, and a little CTk chrome.
+        return font.measure(text) + 36
+
+    def _detect_rows(self, items: list[tuple[str, str]], limit: int):
+        rows: list[list[tuple[str, str]]] = []
+        current: list[tuple[str, str]] = []
+        used = 0
+        for item in items:
+            need = self._detect_pill_need(item[0])
+            if current and used + need > limit:
+                rows.append(current)
+                current = []
+                used = 0
+            current.append(item)
+            used += need
+        if current:
+            rows.append(current)
+        return rows
+
+    def _layout_detect_pills(self) -> None:
+        """Center the build pill and one pill per person under Folder and Archive.
+
+        Leave the widgets alone when the names and the wrap have not changed,
+        so a build click, a resize, or a screen switch does not flash the row.
+        """
+        items: list[tuple[str, str]] = []
+        detected = self._detected_build if self.loaded else ""
+        if detected:
+            items.append((detected, "#343434"))
+        for name in self._detect_names:
+            items.append((name, self._DETECT_COLORS.get(name, "#343434")))
+        if not items:
+            if self._detect_host.winfo_children():
+                for child in list(self._detect_host.winfo_children()):
+                    child.destroy()
+            self._detect_host.grid_remove()
+            self._detect_row_key = ()
+            return
+        try:
+            width = self.winfo_width()
+        except tk.TclError:
+            width = 640
+        if width < 200:
+            width = 640
+        limit = max(200, width - 120)
+        rows = self._detect_rows(items, limit)
+        row_key = tuple(tuple(row) for row in rows)
+        if (
+            row_key == self._detect_row_key
+            and self._detect_host.winfo_children()
+        ):
+            return
+        self._detect_row_key = row_key
+        for child in list(self._detect_host.winfo_children()):
+            child.destroy()
+        self._detect_host.grid(row=1, column=0, pady=(8, 0))
+        for row in rows:
+            line = ctk.CTkFrame(self._detect_host, fg_color="transparent")
+            line.pack(anchor="center")
+            for text, color in row:
+                ctk.CTkLabel(
+                    line, text=text, anchor="center",
+                    corner_radius=10, fg_color=color, text_color="#ffffff",
+                    font=ctk.CTkFont(size=13), padx=10, pady=4,
+                ).pack(side="left", padx=3, pady=2)
+
+    def _place_from_chips(self, chips) -> None:
+        """Two columns, in outfit order, so each row shares a left edge."""
+        for index, chip in enumerate(chips):
+            left = index % 2 == 0
+            chip.grid(
+                row=index // 2,
+                column=0 if left else 1,
+                padx=(0, 28) if left else (0, 0),
+                pady=(0, 6),
+                sticky="w",
+            )
+
+    def _reflow_chips(self) -> None:
+        for _row, chips in list(self._from_chip_rows):
+            self._place_from_chips(chips)
+
+    def _choose_build(self, choice: str) -> None:
+        if choice not in GAME_BUILDS or not self.loaded:
+            return
+        self.game_var.set(choice)
+
+    def _on_game_var(self) -> None:
+        self._sync_build_direction()
+        if hasattr(self, "_build_pills"):
+            self._paint_build_pills()
+
+    def _paint_build_pills(self) -> None:
+        chosen = self.game_var.get()
+        if chosen not in GAME_BUILDS:
+            chosen = GAME_BUILDS[0]
+        detected = self._detected_build if self.loaded else ""
+        for value, pill in self._build_pills.items():
+            selected = value == chosen
+            pill.configure(
+                fg_color=CONVERT if selected else "transparent",
+                border_width=0 if selected else 1,
+                border_color=QUIET_BORDER,
+                text_color="#ffffff" if selected else ("#f2f2f2", "#f2f2f2"),
+            )
+        self._layout_detect_pills()
 
     def _sync_game_build(self) -> None:
-        choice = game_build_for(m.analysis for m in self.loaded)
+        detected = game_build_for(m.analysis for m in self.loaded)
+        self._detected_build = detected
+        # Build conversion always aims at the other build. Outfit conversion
+        # keeps the detected one.
+        choice = (
+            opposite_game_build(detected)
+            if self._is_game_build_mode()
+            else detected
+        )
         self.game_var.set(choice)
-        self.game_menu.configure(state="normal")
+        self._paint_build_pills()
         self._sync_build_direction()
 
     # ------------------------------------------------------------- convert
@@ -1588,10 +1879,7 @@ class App(_Root):
             if missing:
                 tk.messagebox.showwarning(
                     "Outfit name",
-                    "Enter an in-game name for: "
-                    + ", ".join(missing)
-                    + "\n(focus each Convert-from row that targets them), "
-                    "or uncheck \"Set in-game outfit name\".")
+                    "Outfit Name is empty for " + ", ".join(missing) + ".")
                 return
             outfit_display_names = collect_display_names_by_target(
                 namable_ops, names_by_source)
@@ -1777,23 +2065,14 @@ class App(_Root):
             if self._skip_completion_dialog():
                 return
 
-            msg = f"Saved:\n{out}"
-            if bool(self.settings.get("write_convert_log", True)):
-                if isinstance(report, BatchReport):
-                    msg += (
-                        "\n\nIncludes convert.log at the zip root "
-                        "(covers all package folders)."
-                    )
-                else:
-                    msg += "\n\nIncludes convert.log inside the package."
+            parts: list[str] = []
             if warnings:
-                msg += "\n\nWarnings:\n" + "\n".join(f"• {w}" for w in warnings[:12])
+                shown = "\n".join(f"• {w}" for w in warnings[:12])
                 if len(warnings) > 12:
-                    msg += f"\n… +{len(warnings) - 12} more"
-                patch_skips = count_patch_skips(warnings)
-                if patch_skips:
-                    msg += f"\n\nBinary path patch skips/notes: {patch_skips}"
-            msg += "\n\nOpen the output folder?"
+                    shown += f"\n… +{len(warnings) - 12} more"
+                parts.append("Warnings:\n" + shown)
+            parts.append("Open the output folder?")
+            msg = "\n\n".join(parts)
             title = "Converted with warnings" if warnings else "Converted"
             ask = (tk.messagebox.askokcancel if warnings
                    else tk.messagebox.askyesno)

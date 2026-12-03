@@ -70,6 +70,21 @@ def test_format_and_write_staging_log(tmp_path: Path):
     assert "From Elza Walker" in path.read_text(encoding="utf-8")
 
 
+def test_format_records_the_detected_build():
+    report = ConversionReport()
+    ctx = ConvertLogContext(
+        mod_name="Suit",
+        game_label="Ray tracing",
+        outfits="Elza Walker",
+        characters="Claire",
+        package_name="Suit.zip",
+    )
+    text = format_convert_log(report, ctx)
+    assert "=== Input ===" in text
+    assert "Build: Ray tracing" in text
+    assert "Build: Classic" not in text
+
+
 def test_format_omits_empty_changes_and_warnings():
     report = ConversionReport()
     ctx = ConvertLogContext(
@@ -159,6 +174,7 @@ def test_convert_embeds_log_in_folder(tmp_path: Path):
     assert "=== Progress ===" not in body
     assert "Source:" not in body
     assert "Mod name:" in body
+    assert "Build: Classic" in body
     assert "=== Changes (" in body
 
 

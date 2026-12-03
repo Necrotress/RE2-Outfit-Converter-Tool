@@ -5,6 +5,24 @@ All notable changes to **RE2 Remake Outfit Converter** are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project uses [Semantic Versioning](https://semver.org/).
 
+## [1.3.3] — 2026-12-02
+
+Ray-tracing converts finish the batch after a mesh warning, and the window can switch a mod between Classic and Ray tracing.
+
+### Fixed
+
+- One mesh warning no longer stops the rest of a ray-tracing batch.
+- A body prefab that names a missing chain uses the one chain the mod shipped, when the path is the same length.
+- A prefab is not written for a mesh the convert already deleted.
+
+### Changed
+
+- The window is pills: detected characters (Claire and Leon blue), convert-from in two aligned columns, and Build under its own heading.
+
+### Added
+
+- Build conversion switches Classic and Ray tracing on the same outfit, without retargeting the slot.
+
 ## [1.3.2] — 2026-10-16
 
 Ray-tracing converts keep the outfit that was already drawing, and attach a private cloth chain without the classic joint file.
@@ -260,6 +278,7 @@ landed after that release (formerly tracked as 1.1.5 / 1.1.6 / unreleased).
 - Face/hair isolation onto private mesh IDs; AddonFor batch packaging.
 - Same-length binary path patching; Fluffy-ready zip/folder output.
 
+[1.3.3]: https://github.com/Necrotress/RE2-Outfit-Converter-Tool/releases/tag/v1.3.3
 [1.3.2]: https://github.com/Necrotress/RE2-Outfit-Converter-Tool/releases/tag/v1.3.2
 [1.3.1]: https://github.com/Necrotress/RE2-Outfit-Converter-Tool/releases/tag/v1.3.1
 [1.3.0]: https://github.com/Necrotress/RE2-Outfit-Converter-Tool/releases/tag/v1.3.0

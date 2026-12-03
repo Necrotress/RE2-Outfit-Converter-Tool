@@ -206,6 +206,18 @@ COMMON_CUSTOM_IDS = frozenset({
     "pl0099", "pl0080", "pl0081", "pl0088", "pl0089",
 })
 
+# Chains the ray-tracing pak already has. A converted file must not take
+# one of these names: Noir's necktie is pl1005.chain, and replacing it
+# with another costume's cloth chain freezes the outfit change.
+PAK_CHAIN_STEMS = frozenset({
+    "pl1000.chain",
+    "pl1005.chain",
+    "pl1057.chain",
+    "pl1070.chain",
+    "pl1071.chain",
+    "pl1075.chain",
+})
+
 # IDs never used as private face/hair targets
 RESERVED_MESH_IDS = frozenset(
     {o.body_id for o in ALL_OUTFITS}

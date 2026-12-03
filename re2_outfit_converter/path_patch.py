@@ -78,29 +78,47 @@ def patch_binaries(staging: Path, rename_map: dict[str, str],
                 u16_l in ensure_u16() for _, _, _, u16_l in patterns):
             continue
 
-        total = 0
-        for old, new, old_l, u16_l in patterns:
-            if old_l in data_l:
-                data, n = patch_ascii_ci(data, data_l, old, new, old_l)
-                if n:
-                    total += n
-                    data_l = data.lower()
-                    # ASCII overlays don't touch UTF-16 pairs; invalidate only
-                    # if a UTF-16 view was already materialized.
-                    if u16_l_view is not None:
-                        u16_l_view = utf16_ascii_lower(data)
-            if u16_l in ensure_u16():
-                data, n = patch_utf16_ci(data, u16_l_view, old, new, u16_l)
-                if n:
-                    total += n
-                    u16_l_view = utf16_ascii_lower(data)
-                    data_l = data.lower()
+        original = data
+        original_l = data.lower()
+        original_u16 = utf16_ascii_lower(data)
+        edits: list[tuple[int, bytes]] = []
+        claimed: list[tuple[int, int]] = []
 
-        if total:
-            f.write_bytes(data)
+        def take(idx: int, end: int, replacement: bytes) -> None:
+            # Longer paths are recorded first. A shorter id inside one of
+            # those paths must not be written over the longer replacement.
+            for start, stop in claimed:
+                if idx < stop and end > start:
+                    return
+            claimed.append((idx, end))
+            edits.append((idx, replacement))
+
+        for old, new, old_l, u16_l in patterns:
+            start = 0
+            while True:
+                idx = original_l.find(old_l, start)
+                if idx < 0:
+                    break
+                end = idx + len(old_l)
+                take(idx, end, overlay(original[idx:end], old, new, 1))
+                start = end
+            start = 0
+            while True:
+                idx = original_u16.find(u16_l, start)
+                if idx < 0:
+                    break
+                end = idx + len(u16_l)
+                take(idx, end, overlay(original[idx:end], old, new, 2))
+                start = end
+
+        out = bytearray(original)
+        for idx, replacement in edits:
+            out[idx:idx + len(replacement)] = replacement
+        if edits:
+            f.write_bytes(bytes(out))
             report.patch_ops.append(
                 f"{f.relative_to(staging).as_posix()}  "
-                f"({total} path reference(s))"
+                f"({len(edits)} path reference(s))"
             )
     if size_skips:
         report.warnings.append(

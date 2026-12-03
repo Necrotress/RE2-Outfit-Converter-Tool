@@ -13,7 +13,9 @@ from .blender_batch import (
     apply_blender_result_to_report,
     collect_mesh_mdf_jobs,
     collect_shipped_mmtr,
+    copy_identical_streaming_results,
     run_blender_batch,
+    split_identical_streaming_jobs,
 )
 from .blender_detect import probe_blender, resolve_blender_for_convert
 from .formats import (
@@ -35,9 +37,11 @@ from .path_remap import (
 from .chain_convert import convert_chain_to_rt
 from .pfb_convert import convert_chain, convert_pfb
 from .reports import ConversionError, ConversionReport, FormatConversionError
-from .body_prefab import publish_classic_body_prefabs, publish_rt_body_prefabs
+from .body_prefab import publish_classic_body_prefabs, publish_rt_body_prefabs, publish_rt_part_prefabs
+from .relocated_paths import rewrite_relocated_paths
 from .costume_slots import mount_claire_costume_parts
-from .tex_convert import convert_tex_file, convert_tex_to_rt
+from .cloth_cutout import enable_cloth_cutouts
+from .tex_convert import convert_tex_file, convert_tex_to_rt, is_rt_tex
 
 ProgressCb = Callable[[str], None] | None
 
@@ -49,17 +53,19 @@ _RE2_CLAIRE_ID = re.compile(r"^pl1\d{3}$", re.IGNORECASE)
 _FACE_HAIR_FOLDERS = frozenset({
     "pl1050", "pl1057", "pl1060", "pl1070", "pl1071", "pl1075",
 })
+# Isolation only uses pl1800-pl1899 for a private face or hair.
+_PRIVATE_PART_ID = re.compile(r"^pl18\d{2}$", re.IGNORECASE)
 
 
 def _is_face_or_hair_file(path: Path) -> bool:
     stem = path.name.split(".", 1)[0].lower()
-    if stem in _FACE_HAIR_FOLDERS:
+    if stem in _FACE_HAIR_FOLDERS or _PRIVATE_PART_ID.match(stem):
         return True
     # pl1050/pl1050_04/pl1050_04_face_albm.tex — the face id is an ancestor,
-    # not the parent of the texture.
+    # not the parent of the texture. pl1855/pl1855.mesh is private hair.
     for parent in path.parents:
         name = parent.name.lower()
-        if name in _FACE_HAIR_FOLDERS:
+        if name in _FACE_HAIR_FOLDERS or _PRIVATE_PART_ID.match(name):
             return True
         if name == "player":
             break
@@ -186,11 +192,18 @@ def _apply_platform(
         report.mode = "full_convert_to_rt"
     elif report.mode != "dual_pack_strip":
         report.mode = "full_convert"
+    # Size decides which streaming TEX survives, and that comparison does not
+    # need the upgraded version stamp. Fold first so the discarded twin is
+    # never converted.
+    if to_rt:
+        _fold_streaming_texture_twins(staging, report)
     notify("Converting textures…")
     _convert_textures_and_unsupported(staging, report, notify, to_rt=to_rt)
     re3_player_dest = None
     if to_rt:
         _nest_unknown_roots_under_sectionroot(staging, report)
+        # A twin whose paths only match after the flatten still has to collapse.
+        # The pass above already removed the pairs that shared a path.
         _fold_streaming_texture_twins(staging, report)
         re3_player_dest = _relocate_unmounted_player_textures(staging, report)
         re3_mesh_dest = _relocate_re3_player_textures(staging, report)
@@ -202,6 +215,7 @@ def _apply_platform(
         settings, blender_path=blender_path, use_blender=use_blender,
     )
     jobs = collect_mesh_mdf_jobs(staging, to_rt=to_rt)
+    jobs, streaming_twins = split_identical_streaming_jobs(jobs)
     if jobs:
         if blender is None:
             raise ConversionError(reason)
@@ -213,15 +227,32 @@ def _apply_platform(
                 "and RE Mesh Editor (see Settings)."
             )
         notify(f"Blender: {len(jobs)} mesh/mdf job(s)…")
+        shipped_mmtr = collect_shipped_mmtr(staging)
         batch = run_blender_batch(
             blender, jobs, progress=progress,
-            shipped_mmtr=collect_shipped_mmtr(staging),
+            shipped_mmtr=shipped_mmtr,
             re3_player_dest=re3_player_dest,
         )
         apply_blender_result_to_report(staging, batch, report)
-        _drop_stock_shader_overrides(staging, report)
         if batch.message:
             report.warnings.append(batch.message)
+        # The sectionroot file is converted. An identical streaming copy gets
+        # that result instead of a second Blender pass. A pair whose
+        # sectionroot result is missing still converts on its own.
+        retry = copy_identical_streaming_results(
+            staging, streaming_twins, report,
+        )
+        if retry:
+            notify(f"Blender: {len(retry)} streaming mesh/mdf job(s)…")
+            batch = run_blender_batch(
+                blender, retry, progress=progress,
+                shipped_mmtr=shipped_mmtr,
+                re3_player_dest=re3_player_dest,
+            )
+            apply_blender_result_to_report(staging, batch, report)
+            if batch.message:
+                report.warnings.append(batch.message)
+        _drop_stock_shader_overrides(staging, report)
 
     if (
         not report.converted_ops
@@ -241,6 +272,8 @@ def _apply_platform(
         patch_binaries(staging, x64_to_stm_rename_map(), report)
         mount_claire_costume_parts(staging, report, face_slot=face_slot)
         publish_rt_body_prefabs(staging, report)
+        publish_rt_part_prefabs(staging, report)
+        report.warnings.extend(rewrite_relocated_paths(staging))
     else:
         notify("Remapping natives/stm → natives/x64…")
         move_tree_to_classic(staging, report)
@@ -279,6 +312,8 @@ def _apply_platform(
             "Unsupported files (pfb, chain, mmtr) were removed and "
             "nothing else was left to ship."
         )
+    if to_rt:
+        report.warnings.extend(enable_cloth_cutouts(staging))
     return report
 
 
@@ -868,17 +903,22 @@ def _move_unmounted_textures_to(mod_root: Path, dest: Path) -> int:
                 payload: bytes | None = None
                 if under_stm and low_name.endswith(".tex.10"):
                     try:
-                        payload = convert_tex_to_rt(src.read_bytes(), name=src.name)
+                        raw = src.read_bytes()
+                    except OSError:
+                        continue
+                    try:
+                        payload = convert_tex_to_rt(raw, name=src.name)
                         dest_name = src.name[:-2] + "34"
                     except (OSError, ValueError, FormatConversionError):
-                        payload = None
-                        dest_name = src.name
+                        if is_rt_tex(raw):
+                            payload = raw
+                            dest_name = src.name[:-2] + "34"
+                        else:
+                            continue
                 target = dest / dest_name
                 target.parent.mkdir(parents=True, exist_ok=True)
-                if (
-                    target.exists()
-                    and target.stat().st_size >= src.stat().st_size
-                ):
+                held = len(payload) if payload is not None else src.stat().st_size
+                if target.exists() and target.stat().st_size >= held:
                     try:
                         src.unlink()
                     except OSError:

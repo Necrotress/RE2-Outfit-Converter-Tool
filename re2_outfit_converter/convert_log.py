@@ -20,6 +20,7 @@ class ConvertLogContext:
 
     mod_name: str = ""
     source_basename: str = ""
+    game_label: str = ""
     outfits: str = ""
     characters: str = ""
     addonfor: str = ""
@@ -71,6 +72,7 @@ def context_from_analysis(
             or "(unnamed)"
         ),
         source_basename=src,
+        game_label=analysis.game_label,
         outfits=outfits,
         characters=characters,
         addonfor=(analysis.modinfo.addonfor or "").strip(),
@@ -238,9 +240,13 @@ def format_convert_log(
 
     input_lines = [
         f"Mod name: {ctx.mod_name}",
+    ]
+    if ctx.game_label:
+        input_lines.append(f"Build: {ctx.game_label}")
+    input_lines.extend([
         f"Detected outfits: {ctx.outfits}",
         f"Characters: {ctx.characters}",
-    ]
+    ])
     if ctx.addonfor:
         input_lines.append(f"AddonFor: {ctx.addonfor}")
     lines.extend(["=== Input ===", *input_lines])

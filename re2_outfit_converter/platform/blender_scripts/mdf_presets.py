@@ -465,6 +465,36 @@ def align_properties_to_preset(mat, classic_preset, rt_preset, file_re_mdf) -> i
     return added
 
 
+def align_textures_to_preset(mat, rt_preset, file_re_mdf) -> int:
+    """Keep the texture slots the RT shader declares, in that order.
+
+    A classic lamp also binds rain maps. The ray tracing shader does not
+    declare those slots. Leaving them in the file makes the game refuse
+    the whole material file.
+    """
+    bindings = rt_preset.get("Texture Bindings") or []
+    wanted = [item["Texture Type"] for item in bindings]
+    if not wanted:
+        return 0
+    defaults = {
+        item["Texture Type"]: item.get("Texture Path") or "" for item in bindings
+    }
+    have = {tex.textureType: tex for tex in mat.textureList}
+    rebuilt = []
+    for name in wanted:
+        tex = have.get(name)
+        if tex is None:
+            tex = file_re_mdf.TextureBinding()
+            tex.textureType = name
+            tex.texturePath = defaults[name]
+        rebuilt.append(tex)
+    dropped = len(mat.textureList) - len(
+        [tex for tex in mat.textureList if tex.textureType in defaults]
+    )
+    mat.textureList = rebuilt
+    return dropped
+
+
 # Cloth and hair ports name rain slots without the Rec_ prefix. Record_Player
 # samples the Rec_ names, so a rebuild has to copy the authored slot across.
 _RAIN_TEXTURES = {

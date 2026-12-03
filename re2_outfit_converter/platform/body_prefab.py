@@ -14,33 +14,63 @@ from __future__ import annotations
 
 import re
 from pathlib import Path
-
-from ..outfits import Outfit
+from ..outfits import PAK_CHAIN_STEMS, Outfit
 from ..paths import assets_dir, ensure_dir_ci, mesh_roots, parts_dir, resolve_ci
 
 # Body chains the ray-tracing pak already has. A private chain such as
 # pl1004.chain has to be in the mod or the prefab must not name it.
-_PAK_CHAINS = frozenset({
-    "pl1000.chain",
-    "pl1005.chain",
-    "pl1057.chain",
-    "pl1070.chain",
-    "pl1071.chain",
-    "pl1075.chain",
-})
+_PAK_CHAINS = PAK_CHAIN_STEMS
 _TEMPLATE_DIR = "body_prefab"
+_PART_TEMPLATE_DIR = "part_prefab"
 
 
 def publish_rt_body_prefabs(staging: Path, report) -> None:
-    """Add a ``.pfb.17`` next to a classic body prefab RTX would ignore."""
+    """Add a ``.pfb.17`` next to a classic body prefab RTX would ignore.
+
+    Ada copies in this kind of pack are Claire prefabs under ``pl2000``.
+    The same twin covers them, so her body loads the mod mesh on ray tracing.
+    """
+    for pattern in ("pl1000_body_*.pfb.16", "pl2000_body_*.pfb.16"):
+        _publish_derived_prefabs(
+            staging, report, pattern, _TEMPLATE_DIR, "body",
+            transplant=True,
+        )
+
+
+def publish_rt_part_prefabs(staging: Path, report) -> None:
+    """Add a ``.pfb.17`` for a classic hair or face prefab RTX would ignore.
+
+    The author's prefab names the mesh the addons replace. Without the
+    ray-tracing twin, the pak prefab loads a different mesh and those
+    addons never show. Ada's hair prefab is the Claire hair file under
+    ``pl2000``; her face file is a different size and is left as shipped.
+    """
+    for pattern in ("pl1000_hair_*.pfb.16", "pl2000_hair_*.pfb.16"):
+        _publish_derived_prefabs(
+            staging, report, pattern, _PART_TEMPLATE_DIR, "hair",
+        )
+    _publish_derived_prefabs(
+        staging, report, "pl1000_face_*.pfb.16", _PART_TEMPLATE_DIR, "face",
+    )
+
+
+def _publish_derived_prefabs(
+    staging: Path,
+    report,
+    pattern: str,
+    template_dir: str,
+    label: str,
+    *,
+    transplant: bool = False,
+) -> None:
     natives = staging / "natives"
     if not natives.is_dir():
         return
-    pairs = _template_pairs()
+    pairs = _template_pairs(template_dir)
     if not pairs:
         return
     shipped = _chain_stems(natives)
-    for prefab in natives.rglob("pl1000_body_*.pfb.16"):
+    for prefab in natives.rglob(pattern):
         if not prefab.is_file():
             continue
         dest = prefab.with_name(prefab.name.split(".", 1)[0] + ".pfb.17")
@@ -52,12 +82,12 @@ def publish_rt_body_prefabs(staging: Path, report) -> None:
             report.warnings.append(f"{prefab.name}: {exc}")
             continue
         derived = _derive(mod, pairs)
-        if derived is None:
+        if derived is None and transplant:
             derived = _transplant_custom_chain(mod, prefab.name)
         if derived is None:
             if _custom_chains(mod):
                 report.warnings.append(
-                    f"{prefab.name}: body chain was not attached to a ray "
+                    f"{prefab.name}: {label} chain was not attached to a ray "
                     "tracing prefab, so those parts stay on the vanilla rig."
                 )
             continue
@@ -66,20 +96,34 @@ def publish_rt_body_prefabs(staging: Path, report) -> None:
             if stem not in shipped
         ]
         if missing:
+            derived = _point_missing_chain_at_shipped(derived, missing, natives)
+            missing = [
+                stem for stem in _custom_chains(derived)
+                if stem not in shipped
+            ]
+        if missing:
             report.warnings.append(
                 f"{prefab.name}: ray tracing prefab was not written because "
                 f"{', '.join(missing)} is not in the mod."
             )
             continue
+        removed = _removed_mesh_still_named(derived, staging, report)
+        if removed:
+            report.warnings.append(
+                f"{prefab.name}: ray tracing prefab was not written because "
+                f"{removed} is not in the mod."
+            )
+            continue
         dest.write_bytes(derived)
-        chains = ", ".join(sorted(_chain_stems_in(derived))) or "its chain"
+        chains = ", ".join(sorted(_chain_stems_in(derived)))
+        loaded = chains or "the mod mesh"
         report.warnings.append(
-            f"{prefab.name}: ray tracing body prefab loads {chains}."
+            f"{prefab.name}: ray tracing {label} prefab loads {loaded}."
         )
 
 
-def _template_pairs() -> list[tuple[bytes, bytes]]:
-    folder = assets_dir() / _TEMPLATE_DIR
+def _template_pairs(folder_name: str = _TEMPLATE_DIR) -> list[tuple[bytes, bytes]]:
+    folder = assets_dir() / folder_name
     if not folder.is_dir():
         return []
     pairs: list[tuple[bytes, bytes]] = []
@@ -267,7 +311,7 @@ def _transplant_custom_chain(classic: bytes, prefab_name: str) -> bytes | None:
     """
     if not _custom_chains(classic):
         return None
-    template = _chain_template(prefab_name)
+    template = _chain_template(prefab_name, classic)
     if template is None:
         return None
     data = template
@@ -319,23 +363,68 @@ def _same_suffix_material_pairs(
     return pairs
 
 
-def _chain_template(prefab_name: str) -> bytes | None:
-    """The slot's ray-tracing body, or Noir's when that slot ships no chain."""
+def _chain_template(prefab_name: str, classic: bytes | None = None) -> bytes | None:
+    """A chain-bearing ray-tracing body whose materials fit this prefab.
+
+    Elza and Military ship no chain, so they borrow one. Noir is the
+    fallback. A body that names ``Skin`` takes a template that also names
+    ``Skin`` when the mesh path is the same length, so those parts are not
+    left on Noir's material list.
+    """
     folder = assets_dir() / _TEMPLATE_DIR
-    token = _template_slot_token(prefab_name)
-    direct = folder / f"pl1000_body_{token}.pfb.17"
-    if direct.is_file():
-        data = direct.read_bytes()
-        if _chain_stems_in(data):
-            return data
-    donor = folder / "pl1000_body_costume_a.pfb.17"
-    if not donor.is_file() or len(token) != len("costume_a"):
+    if not folder.is_dir():
         return None
-    return _replace_u16(
-        donor.read_bytes(),
-        "pl1000_body_costume_a",
-        f"pl1000_body_{token}",
-    )
+    token = _template_slot_token(prefab_name)
+    mesh_new = _player_resource(classic, ".mesh") if classic else None
+    chain_new = _player_resource(classic, ".chain") if classic else None
+    viable: list[tuple[int, bool, bool, str, bytes]] = []
+    for path in sorted(folder.glob("pl1000_body_*.pfb.17")):
+        data = path.read_bytes()
+        if not _chain_stems_in(data):
+            continue
+        slot = _template_slot_token(path.name)
+        if len(slot) != len(token):
+            continue
+        mesh_old = _player_resource(data, ".mesh")
+        chain_old = _player_resource(data, ".chain")
+        if not mesh_old or not chain_old:
+            continue
+        if mesh_new and len(mesh_old) != len(mesh_new):
+            continue
+        if chain_new and len(chain_old) != len(chain_new):
+            continue
+        score = _suffix_overlap(data, classic) if classic else 0
+        viable.append((score, slot == token, slot == "costume_a", slot, data))
+    if not viable:
+        return None
+    score, _own, _noir, slot, data = max(viable)
+    if slot != token:
+        renamed = _replace_u16(
+            data, f"pl1000_body_{slot}", f"pl1000_body_{token}",
+        )
+        if renamed is None:
+            return None
+        data = renamed
+    return data
+
+
+def _suffix_overlap(template: bytes, classic: bytes) -> int:
+    """How many material suffixes can move without changing their length."""
+    classic_by_suffix: dict[str, list[str]] = {}
+    for name in _prefab_mat_names(classic):
+        _id, _, suffix = name.partition("_")
+        if suffix:
+            classic_by_suffix.setdefault(suffix, []).append(name)
+    count = 0
+    used: set[str] = set()
+    for name in _prefab_mat_names(template):
+        _id, _, suffix = name.partition("_")
+        if not suffix or suffix in used:
+            continue
+        if any(len(other) == len(name) for other in classic_by_suffix.get(suffix, ())):
+            used.add(suffix)
+            count += 1
+    return count
 
 
 def _player_resource(data: bytes, suffix: str) -> str | None:
@@ -384,6 +473,68 @@ def _custom_chains(data: bytes) -> list[str]:
     return sorted(stem for stem in _chain_stems_in(data) if stem not in _PAK_CHAINS)
 
 
+def _shipped_private_chain(natives: Path) -> tuple[str, str] | None:
+    """The one private chain, as ``(pl1688.chain, pl1000/pl1688.chain)``."""
+    found: set[tuple[str, str]] = set()
+    for path in natives.rglob("*"):
+        if not path.is_file():
+            continue
+        low = path.name.lower()
+        if ".chain." not in low:
+            continue
+        stem = low.split(".chain.", 1)[0] + ".chain"
+        if stem in _PAK_CHAINS:
+            continue
+        parts = [part.lower() for part in path.parts]
+        try:
+            at = parts.index("player")
+        except ValueError:
+            continue
+        rel = "/".join([*parts[at + 1:-1], stem])
+        found.add((stem, rel))
+    if len(found) != 1:
+        return None
+    return found.pop()
+
+
+def _point_missing_chain_at_shipped(
+    data: bytes, missing: list[str], natives: Path,
+) -> bytes:
+    """Aim a prefab at the chain file the mod shipped.
+
+    A ported costume can name ``pl2000/pl2000.chain`` while the file on
+    disk is ``pl1000/pl1688.chain``. Leaving that path makes ray tracing
+    drop the prefab, so the pak outfit draws. The folder and the file
+    name move together, and only when that slice is the same length.
+    """
+    if len(missing) != 1:
+        return data
+    shipped = _shipped_private_chain(natives)
+    if shipped is None:
+        return data
+    _stem, rel = shipped
+    old = missing[0]
+    updated = data
+    i = 0
+    while i + 1 < len(data):
+        slot = _wstring_at(data, i)
+        if slot is None:
+            i += 2
+            continue
+        text, end = slot
+        norm = text.replace("\\", "/")
+        low = norm.lower()
+        marker = "/" + old
+        if low.endswith(marker):
+            slash = low.rfind("/", 0, len(low) - len(marker))
+            if slash >= 0:
+                tail = norm[slash + 1:]
+                if len(tail) == len(rel) and tail.lower() != rel:
+                    updated = _replace_u16(updated, tail, rel)
+        i = end if end % 2 == 0 else end + 1
+    return updated
+
+
 _MAT_NAME_RE = re.compile(r"pl[0-9]{4}_[A-Za-z0-9_]+_Mat")
 # Primary slot of each Claire outfit. Jacket stays on the default prefab:
 # costume_1 points at the alternate mdf, which is not what draws the mesh.
@@ -396,6 +547,99 @@ _SOURCE_BODY_TEMPLATE = {
     "military": "pl1000_body_costume_b.pfb.17",
     "elza": "pl1000_body_costume_c.pfb.17",
 }
+
+
+def point_body_prefab_at_shipped_mesh(
+    staging: Path,
+    report,
+    body_id: str,
+    slot: str,
+) -> None:
+    """Point a body prefab at the mesh this mod actually shipped.
+
+    Renaming ``costume_8`` to ``costume_b`` does not change the path inside
+    the file. The ray-tracing twin then still loads the vanilla mesh, and
+    the converted body never draws. A prefab that already names a mesh in
+    the mod is left as written. The body id is the same length on every
+    Claire slot, so the character count in front of each name stays put.
+
+    Classic ``.pfb.16`` is left alone. Rewriting its mesh path and material
+    names is what hides the body on a classic slot change.
+    """
+    if len(body_id) != 6 or not _body_mesh_present(staging, body_id):
+        return
+    natives = staging / "natives"
+    if not natives.is_dir():
+        return
+    for path in natives.rglob(f"pl1000_body_{slot}.pfb.17"):
+        if not path.is_file():
+            continue
+        try:
+            data = path.read_bytes()
+        except OSError:
+            continue
+        named = _prefab_body_mesh_id(data)
+        if (
+            named is None
+            or named.lower() == body_id.lower()
+            or len(named) != len(body_id)
+            or _body_mesh_present(staging, named)
+        ):
+            continue
+        token = _prefab_body_slot_token(data) or slot
+        updated = _retarget_source_body(
+            data, named, body_id, token, slot, staging,
+        )
+        updated = _start_the_chain_this_mesh_uses(
+            updated, staging, body_id, slot,
+        )
+        updated = _prefab_that_matches_the_body(updated, staging, body_id, slot)
+        if updated == data:
+            continue
+        path.write_bytes(updated)
+        chains = ", ".join(sorted(_chain_stems_in(updated))) or "no chain"
+        report.warnings.append(
+            f"{path.name}: ray tracing body prefab loads "
+            f"pl1000/{body_id}/{body_id}.mesh and {chains}."
+        )
+
+
+def _prefab_body_mesh_id(data: bytes) -> str | None:
+    """Body id in ``pl1000/<id>/<id>.mesh``, when the prefab names one."""
+    i = 0
+    while i + 1 < len(data):
+        slot = _wstring_at(data, i)
+        if slot is None:
+            i += 2
+            continue
+        text, end = slot
+        parts = text.replace("\\", "/").split("/")
+        stem = parts[-1].split(".", 1)[0] if parts else ""
+        if (
+            len(parts) >= 3
+            and parts[-1].lower().endswith(".mesh")
+            and parts[-2].lower() == stem.lower()
+            and parts[-3].lower() == "pl1000"
+            and len(parts[-2]) == 6
+        ):
+            return parts[-2]
+        i = end if end % 2 == 0 else end + 1
+    return None
+
+
+def _prefab_body_slot_token(data: bytes) -> str | None:
+    i = 0
+    while i + 1 < len(data):
+        slot = _wstring_at(data, i)
+        if slot is None:
+            i += 2
+            continue
+        text, end = slot
+        if text.startswith("pl1000_body_"):
+            return text[len("pl1000_body_"):]
+        i = end if end % 2 == 0 else end + 1
+    return None
+
 
 
 def publish_rt_slot_body_prefab(
@@ -424,6 +668,12 @@ def publish_rt_slot_body_prefab(
         path for path in natives.rglob(f"pl1000_body_{slot}.pfb.17")
         if path.is_file()
     ]
+    # The source template always names <body>/<body>.mesh. A mod that
+    # shipped the body as pl1000.mesh inside the costume folder already
+    # has a prefab pointing at that file. Replacing it makes the game
+    # miss the mesh and draw the vanilla outfit.
+    if _prefab_names_mesh_on_disk(existing, staging):
+        return
     if _prefab_keeps_shipped_chain(existing, staging):
         return
     template_path = _source_body_template(source)
@@ -437,6 +687,8 @@ def publish_rt_slot_body_prefab(
         slot,
         staging,
     )
+    data = _start_the_chain_this_mesh_uses(data, staging, body_id, slot)
+    data = _prefab_that_matches_the_body(data, staging, body_id, slot)
     if existing and all(path.read_bytes() == data for path in existing):
         return
     missing = [
@@ -483,6 +735,92 @@ def publish_rt_jacket_body_prefab(
     )
 
 
+def _prefab_names_mesh_on_disk(paths: list[Path], staging: Path) -> bool:
+    """True when a prefab already names a player mesh file in this mod."""
+    for path in paths:
+        try:
+            data = path.read_bytes()
+        except OSError:
+            continue
+        if _player_mesh_on_disk(data, staging):
+            return True
+    return False
+
+
+def _removed_mesh_still_named(data: bytes, staging: Path, report) -> str | None:
+    """A mesh the convert deleted, if this prefab still names it.
+
+    Blender can fail one file and the source is removed. The classic prefab
+    still names that mesh. Writing the ray-tracing twin then asks the game
+    for a file that is gone: the part does not draw, and the outfit switch
+    freezes. A convert that did not delete the mesh is left to the existing
+    publish path.
+    """
+    notes = " ".join(
+        str(item) for item in (
+            *getattr(report, "failed_ops", ()),
+            *getattr(report, "removed_ops", ()),
+        )
+    ).lower()
+    if ".mesh" not in notes:
+        return None
+    i = 0
+    while i + 1 < len(data):
+        slot = _wstring_at(data, i)
+        if slot is None:
+            i += 2
+            continue
+        text, end = slot
+        parts = text.replace("\\", "/").split("/")
+        base = parts[-1] if parts else ""
+        if (
+            len(parts) >= 3
+            and base.lower().endswith(".mesh")
+            and parts[-3].lower() == "pl1000"
+        ):
+            token = base.lower()
+            stem = base.split(".", 1)[0]
+            if token in notes and not _mesh_stem_present(
+                staging, parts[-2], stem,
+            ):
+                return token
+        i = end if end % 2 == 0 else end + 1
+    return None
+
+
+def _player_mesh_on_disk(data: bytes, staging: Path) -> bool:
+    i = 0
+    while i + 1 < len(data):
+        slot = _wstring_at(data, i)
+        if slot is None:
+            i += 2
+            continue
+        text, end = slot
+        parts = text.replace("\\", "/").split("/")
+        base = parts[-1] if parts else ""
+        if (
+            len(parts) >= 3
+            and base.lower().endswith(".mesh")
+            and parts[-3].lower() == "pl1000"
+            and _mesh_stem_present(staging, parts[-2], base.split(".", 1)[0])
+        ):
+            return True
+        i = end if end % 2 == 0 else end + 1
+    return False
+
+
+def _mesh_stem_present(staging: Path, folder_id: str, stem: str) -> bool:
+    prefix = stem.lower() + ".mesh"
+    for root in mesh_roots():
+        folder = resolve_ci(staging, f"{root}/{folder_id}")
+        if folder is None:
+            continue
+        for path in folder.iterdir():
+            if path.is_file() and path.name.lower().startswith(prefix):
+                return True
+    return False
+
+
 def _prefab_keeps_shipped_chain(paths: list[Path], staging: Path) -> bool:
     """True when this slot's prefab already names a private chain in the mod.
 
@@ -497,6 +835,144 @@ def _prefab_keeps_shipped_chain(paths: list[Path], staging: Path) -> bool:
         if any(_chain_on_disk(staging, stem) for stem in _custom_chains(data)):
             return True
     return False
+
+
+def _slot_body_template(slot: str) -> bytes | None:
+    name = (
+        "pl1000_body_default.pfb.17"
+        if slot in ("", "default")
+        else f"pl1000_body_{slot}.pfb.17"
+    )
+    path = assets_dir() / _TEMPLATE_DIR / name
+    if not path.is_file():
+        return None
+    return path.read_bytes()
+
+
+def _mdf_material_names(staging: Path, body_id: str) -> set[str]:
+    natives = staging / "natives"
+    if not natives.is_dir():
+        return set()
+    prefix = body_id.lower() + ".mdf2."
+    found: set[str] = set()
+    for path in natives.rglob("*"):
+        if not path.is_file() or not path.name.lower().startswith(prefix):
+            continue
+        try:
+            found |= _prefab_mat_names(path.read_bytes())
+        except OSError:
+            continue
+    return found
+
+
+# Bone names that only one pak chain drives. The chain file lists the
+# last link; the mesh lists every link, so the shared prefix is enough.
+_MESH_CHAIN_MARKERS = (
+    ("necklaceChain_", "pl1000.chain"),
+    ("neckTie_", "pl1005.chain"),
+)
+
+
+def _chain_the_mesh_uses(staging: Path, body_id: str) -> str | None:
+    """Pak chain whose bones are in this body mesh, if there is one."""
+    for root in mesh_roots():
+        folder = resolve_ci(staging, f"{root}/{body_id}")
+        if folder is None:
+            continue
+        for path in folder.iterdir():
+            if not path.is_file() or ".mesh" not in path.name.lower():
+                continue
+            try:
+                data = path.read_bytes()
+            except OSError:
+                continue
+            for marker, stem in _MESH_CHAIN_MARKERS:
+                if marker.encode("ascii") in data or marker.encode("utf-16le") in data:
+                    return stem
+    return None
+
+
+def _template_naming_chain(stem: str, staging: Path, body_id: str) -> bytes | None:
+    """Chain-bearing body prefab that shares the most material names."""
+    folder = assets_dir() / _TEMPLATE_DIR
+    if not folder.is_dir():
+        return None
+    shipped = {_mat_suffix(name) for name in _mdf_material_names(staging, body_id)}
+    best: tuple[int, str, bytes] | None = None
+    for path in sorted(folder.glob("pl1000_body_*.pfb.17")):
+        try:
+            data = path.read_bytes()
+        except OSError:
+            continue
+        if stem not in _chain_stems_in(data):
+            continue
+        have = {_mat_suffix(name) for name in _prefab_mat_names(data)}
+        score = len(shipped & have) if shipped else 0
+        rank = (score, path.name)
+        if best is None or rank > (best[0], best[1]):
+            best = (score, path.name, data)
+    return None if best is None else best[2]
+
+
+def _mat_suffix(name: str) -> str:
+    return name.split("_", 1)[1] if "_" in name else name
+
+
+def _start_the_chain_this_mesh_uses(
+    data: bytes, staging: Path, body_id: str, slot: str,
+) -> bytes:
+    """Give a necklace mesh the jacket chain when this prefab has none.
+
+    Noir's prefab always names a chain. The military prefab does not.
+    Writing that file onto Noir leaves the necklace undriven and the body
+    never spawns; switching to the slot freezes. The military slot drops
+    the jacket chain again afterwards, because starting it there freezes.
+    """
+    needed = _chain_the_mesh_uses(staging, body_id)
+    if not needed or needed in _chain_stems_in(data):
+        return data
+    template = _template_naming_chain(needed, staging, body_id)
+    if template is None:
+        return data
+    named = _prefab_body_mesh_id(template)
+    if not named or len(named) != len(body_id):
+        return data
+    token = _prefab_body_slot_token(template) or slot
+    return _retarget_source_body(
+        template, named, body_id, token, slot, staging,
+    )
+
+
+def _prefab_that_matches_the_body(
+    candidate: bytes, staging: Path, body_id: str, slot: str,
+) -> bytes:
+    """Keep the slot prefab when the shipped body is that outfit.
+
+    A vanilla tank prefab pasted onto Military still lists the tank parts
+    and starts ``pl1000.chain``. This mesh is the military body, so those
+    names are not in its material file. Loading the jacket chain there
+    freezes the outfit change. The slot's own prefab already names this
+    mesh and does not start that chain.
+    """
+    shipped = _mdf_material_names(staging, body_id)
+    if not shipped:
+        return candidate
+    template = _slot_body_template(slot)
+    if template is None or template == candidate:
+        return candidate
+    if (_prefab_body_mesh_id(template) or "").lower() != body_id.lower():
+        return candidate
+    candidate_names = _prefab_mat_names(candidate)
+    template_names = _prefab_mat_names(template)
+    if not candidate_names or not template_names:
+        return candidate
+    if template_names - shipped:
+        return candidate
+    if not (candidate_names - shipped):
+        return candidate
+    if len(template_names & shipped) < len(candidate_names & shipped):
+        return candidate
+    return template
 
 
 def _prefab_mat_names(data: bytes) -> set[str]:
@@ -566,7 +1042,10 @@ def _retarget_source_body(
     slot: str,
     staging: Path,
 ) -> bytes:
-    """Point the source prefab at ``body_id`` without changing a pak chain.
+    """Point the source prefab at ``body_id``.
+
+    A pak chain stays put when the mod did not ship a replacement. A
+    replacement that moved with the body id is the chain this mesh runs.
 
     The mesh lives in ``pl1000/<body>/<body>.mesh``. Replacing only the
     filename leaves the folder as the source id and the body does not load.
@@ -607,13 +1086,20 @@ def _retarget_source_body(
 def _retarget_shipped_chains(
     data: bytes, src_id: str, body_id: str, staging: Path,
 ) -> bytes:
-    """A chain the mod shipped moves with the body id. A pak chain does not."""
+    """Point the prefab at the chain file this mod shipped for the new id.
+
+    Noir's prefab names ``pl1005.chain``, which the pak also has. The disco
+    suit replaces that file, and a Military convert renames it to
+    ``pl1006.chain``. Leaving the pak name starts Noir's necktie on a mesh
+    that does not have one, and the body does not spawn. A pak name stays
+    only when the mod did not ship the renamed file.
+    """
     src = src_id.lower()
     for stem in sorted(_chain_stems_in(data), key=len, reverse=True):
-        if stem in _PAK_CHAINS or not stem.startswith(src + "."):
+        if not stem.startswith(src + "."):
             continue
         new_stem = body_id + stem[len(src):]
-        if not _chain_on_disk(staging, new_stem):
+        if new_stem == stem or not _chain_on_disk(staging, new_stem):
             continue
         data = _replace_u16(data, stem, new_stem)
     return data

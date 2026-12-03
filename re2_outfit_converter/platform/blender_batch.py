@@ -46,8 +46,34 @@ class BlenderBatchResult:
     material_notes: list[str] = field(default_factory=list)
 
 
+def restore_obfuscated_mesh_magic(staging: Path) -> int:
+    """Put the MESH fourcc back when a mod swapped it for MXOH.
+
+    The rest of the file is a normal mesh. Leaving MXOH makes RE Mesh
+    Editor drop the file, and the game draws the vanilla outfit.
+    """
+    natives = staging / "natives"
+    if not natives.is_dir():
+        return 0
+    fixed = 0
+    for path in natives.rglob("*"):
+        if not path.is_file() or ".mesh." not in path.name.lower():
+            continue
+        try:
+            with path.open("r+b") as handle:
+                if handle.read(4) != b"MXOH":
+                    continue
+                handle.seek(0)
+                handle.write(b"MESH")
+        except OSError:
+            continue
+        fixed += 1
+    return fixed
+
+
 def collect_mesh_mdf_jobs(staging: Path, *, to_rt: bool = False) -> list[BlenderJob]:
     """Find mesh/mdf2 under staging natives and build the other platform's paths."""
+    restore_obfuscated_mesh_magic(staging)
     natives = staging / "natives"
     if not natives.is_dir():
         return []
@@ -75,6 +101,86 @@ def collect_mesh_mdf_jobs(staging: Path, *, to_rt: bool = False) -> list[Blender
     # mesh job runs first.
     jobs.sort(key=lambda job: 0 if job.kind.startswith("mesh") else 1)
     return jobs
+
+
+def section_counterpart(path: Path) -> Path | None:
+    """The same file with the ``streaming`` folder removed, if it sits under one."""
+    parts = path.parts
+    for index, part in enumerate(parts):
+        if part.lower() == "streaming":
+            return Path(*parts[:index], *parts[index + 1:])
+    return None
+
+
+def split_identical_streaming_jobs(
+    jobs: list[BlenderJob],
+) -> tuple[list[BlenderJob], list[tuple[BlenderJob, BlenderJob]]]:
+    """Drop a streaming mesh or mdf that is a byte copy of the sectionroot file.
+
+    The sectionroot job still converts. After it does, copy that result over
+    the streaming twin. A streaming file that differs, or that has no
+    sectionroot twin, stays a job of its own.
+    """
+    by_src = {job.src.resolve(): job for job in jobs}
+    skip: set[Path] = set()
+    pairs: list[tuple[BlenderJob, BlenderJob]] = []
+    for job in jobs:
+        twin_path = section_counterpart(job.src)
+        if twin_path is None:
+            continue
+        section = by_src.get(twin_path.resolve())
+        if section is None or section.kind != job.kind:
+            continue
+        try:
+            if job.src.stat().st_size != section.src.stat().st_size:
+                continue
+            if job.src.read_bytes() != section.src.read_bytes():
+                continue
+        except OSError:
+            continue
+        pairs.append((job, section))
+        skip.add(job.src.resolve())
+    kept = [job for job in jobs if job.src.resolve() not in skip]
+    return kept, pairs
+
+
+def copy_identical_streaming_results(
+    staging: Path,
+    pairs: list[tuple[BlenderJob, BlenderJob]],
+    report: ConversionReport,
+) -> list[BlenderJob]:
+    """Copy each converted sectionroot file onto its identical streaming twin.
+
+    Streaming jobs whose sectionroot result is missing come back so they can
+    still be converted on their own.
+    """
+    retry: list[BlenderJob] = []
+
+    def rel_of(path: Path) -> str:
+        try:
+            return path.relative_to(staging).as_posix()
+        except ValueError:
+            return path.name
+
+    for streaming, section in pairs:
+        if not section.dst.is_file():
+            retry.append(streaming)
+            continue
+        try:
+            streaming.dst.write_bytes(section.dst.read_bytes())
+            if (
+                streaming.src.exists()
+                and streaming.src.resolve() != streaming.dst.resolve()
+            ):
+                streaming.src.unlink()
+        except OSError as exc:
+            report.warnings.append(
+                f"Could not copy streaming twin {streaming.src.name}: {exc}"
+            )
+            retry.append(streaming)
+            continue
+        report.converted_ops.append(f"streaming twin: {rel_of(streaming.dst)}")
+    return retry
 
 
 def collect_shipped_mmtr(staging: Path) -> list[str]:
